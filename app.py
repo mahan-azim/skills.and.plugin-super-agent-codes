@@ -94,7 +94,7 @@ def backend(account,key,method,data=None):
         return
     import boto3
     from botocore.config import Config
-    s3=boto3.client("s3",endpoint_url=account.endpoint,aws_access_key_id=account.access_key,aws_secret_access_key=account.secret_key,region_name=account.region,config=Config(connect_timeout=10,read_timeout=60,retries={"max_attempts":0},s3={"addressing_style":"path"}))
+    s3=boto3.client("s3",endpoint_url=account.endpoint,aws_access_key_id=account.access_key,aws_secret_access_key=account.secret_key,region_name=account.region,config=Config(connect_timeout=10,read_timeout=60,retries={"max_attempts":0},s3={"addressing_style":"virtual" if account.provider=="RAILWAY" else "path"}))
     if method=="PUT":
         s3.put_object(Bucket=account.bucket,Key=key,Body=data,ContentType="application/zip")
     else:
