@@ -14,6 +14,15 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaises(ValueError): accounts(c)
         c["STORAGE_ALLOW_MULTIPLE_ACCOUNTS_CLOUDFLARE"]=True
         with self.assertRaises(ValueError): accounts(c)
+    def test_private_sia_endpoint_only(self):
+        c={k.replace("CLOUDFLARE","SIA"):v for k,v in self.config().items()}
+        c["STORAGE_SIA_ENDPOINT_0"]="http://sia-s3d.railway.internal:8000"
+        self.assertEqual(accounts(c)[0].provider,"SIA")
+        for url in ("http://outside.test:8000","http://sia-s3d.railway.internal:8001","http://sia-s3d.railway.internal:8000/path"):
+            c["STORAGE_SIA_ENDPOINT_0"]=url
+            with self.assertRaises(ValueError): accounts(c)
+        c=self.config(); c["STORAGE_CLOUDFLARE_ENDPOINT_0"]="http://sia-s3d.railway.internal:8000"
+        with self.assertRaises(ValueError): accounts(c)
     def test_limits(self):
         a=accounts(self.config()); self.assertIsNone(select_storage(a,{"cloudflare-0":95},6)); self.assertEqual(select_storage(a,{},100).id,"cloudflare-0")
     def test_zip(self): self.assertEqual(len(validate_zip(archive())),64)

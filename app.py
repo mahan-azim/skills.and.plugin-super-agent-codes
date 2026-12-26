@@ -1,4 +1,4 @@
-import os, uuid, contextlib, sqlite3, logging, hashlib, asyncio
+import os, uuid, contextlib, sqlite3, logging, hashlib, asyncio, time
 from fastapi import FastAPI, Request, Header, HTTPException, Depends
 from fastapi.responses import Response
 from config_store import load_config, accounts, plan_limits, validate_zip, select_storage, MAX_ZIP
@@ -7,6 +7,7 @@ log=logging.getLogger(__name__)
 CFG=load_config()
 ACCOUNTS=accounts(CFG)
 PLANS=plan_limits(CFG)
+SIA_READY={}
 DB={"auth":os.getenv("AUTH_DATABASE_URL",""),"skills":os.getenv("SKILLS_DATABASE_URL","")}
 DEV={"auth":os.getenv("SKILLS_DEV_AUTH_SQLITE",""),"skills":os.getenv("SKILLS_DEV_CATALOG_SQLITE","")}
 
@@ -44,6 +45,38 @@ def init():
         sql("""CREATE TABLE IF NOT EXISTS skill_access (skill_id TEXT NOT NULL REFERENCES skills(id), user_id TEXT NOT NULL, installed INTEGER NOT NULL DEFAULT 0, granted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(skill_id,user_id))""")
         sql("CREATE INDEX IF NOT EXISTS skill_access_user_idx ON skill_access(user_id)")
         sql("CREATE INDEX IF NOT EXISTS versions_hash_idx ON versions(sha256)")
+
+    for account in ACCOUNTS:
+        if account.provider == "SIA":
+            SIA_READY[account.id] = ensure_sia_bucket(account)
+
+def s3_client(account, timeout=10):
+    import boto3
+    from botocore.config import Config
+    return boto3.client("s3", endpoint_url=account.endpoint, aws_access_key_id=account.access_key,
+        aws_secret_access_key=account.secret_key, region_name=account.region,
+        config=Config(connect_timeout=timeout, read_timeout=timeout if timeout != 10 else 60,
+        retries={"max_attempts":0}, s3={"addressing_style":"virtual" if account.provider=="RAILWAY" else "path"}))
+
+def ensure_sia_bucket(account, attempts=8):
+    # Provision only the configured private bucket, never display credentials.
+    from botocore.exceptions import ClientError
+    for attempt in range(attempts):
+        try:
+            client=s3_client(account, timeout=3)
+            try:
+                client.head_bucket(Bucket=account.bucket)
+            except ClientError as error:
+                if str(error.response.get("Error",{}).get("Code")) not in ("404","NoSuchBucket","NotFound"):
+                    raise
+                client.create_bucket(Bucket=account.bucket)
+                client.head_bucket(Bucket=account.bucket)
+            log.warning("SIA_BUCKET_READY")
+            return True
+        except Exception:
+            if attempt+1 < attempts: time.sleep(2)
+    log.warning("SIA_BUCKET_NOT_READY")
+    return False
 
 def user(authorization: str=Header(default="")):
     client=CFG.get("GOOGLE_CLIENT_ID")
@@ -92,9 +125,7 @@ def backend(account,key,method,data=None):
                     chunks.append(chunk)
                 return b"".join(chunks)
         return
-    import boto3
-    from botocore.config import Config
-    s3=boto3.client("s3",endpoint_url=account.endpoint,aws_access_key_id=account.access_key,aws_secret_access_key=account.secret_key,region_name=account.region,config=Config(connect_timeout=10,read_timeout=60,retries={"max_attempts":0},s3={"addressing_style":"virtual" if account.provider=="RAILWAY" else "path"}))
+    s3=s3_client(account)
     if method=="PUT":
         s3.put_object(Bucket=account.bucket,Key=key,Body=data,ContentType="application/zip")
     else:
@@ -105,7 +136,7 @@ def backend(account,key,method,data=None):
 
 @app.get("/health")
 def health():
-    return {"ok":True,"auth_database_configured":bool(DB["auth"] or DEV["auth"]),"skills_database_configured":bool(DB["skills"] or DEV["skills"]),"auth_configured":bool(CFG.get("GOOGLE_CLIENT_ID")),"storage_configured":len(ACCOUNTS)}
+    return {"ok":True,"auth_database_configured":bool(DB["auth"] or DEV["auth"]),"skills_database_configured":bool(DB["skills"] or DEV["skills"]),"auth_configured":bool(CFG.get("GOOGLE_CLIENT_ID")),"storage_configured":len(ACCOUNTS),"sia_ready":any(SIA_READY.values())}
 
 @app.get("/v1/me")
 def me(uid=Depends(user)):
@@ -159,7 +190,7 @@ def store_version(uid,name,data,digest,skill_id):
             if existing["state"]!="ready" or existing["size_bytes"]!=size: raise HTTPException(503,"Upload unavailable")
         else:
             rows=sql("SELECT provider,COALESCE(SUM(size_bytes),0) AS n FROM objects GROUP BY provider").fetchall()
-            account=select_storage(ACCOUNTS,{r["provider"]:r["n"] for r in rows},size)
+            account=select_storage([a for a in ACCOUNTS if a.provider!="SIA" or SIA_READY.get(a.id,False)],{r["provider"]:r["n"] for r in rows},size)
             if account is None: raise HTTPException(503,"No storage capacity configured")
             sql("INSERT INTO objects(sha256,provider,object_key,size_bytes,state) VALUES (?,?,?,?,?)",(digest,account.id,key,size,"pending"))
         if skill_id:

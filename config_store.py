@@ -56,7 +56,10 @@ def accounts(config):
             def val(name, default=""): return config.get(prefix+f"{name}_{i}", default)
             endpoint = val("ENDPOINT")
             url = urlsplit(endpoint)
-            if url.scheme != "https" or not url.hostname or url.username or url.password or url.query or url.fragment:
+            # Railway private networking encrypts traffic between services with WireGuard.
+            # The exception is deliberately limited to the dedicated, internal Sia gateway.
+            private_sia = provider == "SIA" and endpoint.rstrip("/") == "http://sia-s3d.railway.internal:8000"
+            if (url.scheme != "https" and not private_sia) or not url.hostname or url.username or url.password or url.query or url.fragment:
                 raise ValueError(f"{provider}: HTTPS endpoint required")
             kind=val("TYPE","s3")
             if kind not in ("s3","node") or (provider!="ORACLE" and kind=="node"):
