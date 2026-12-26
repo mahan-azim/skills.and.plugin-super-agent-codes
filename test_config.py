@@ -25,6 +25,17 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaises(ValueError): accounts(c)
     def test_limits(self):
         a=accounts(self.config()); self.assertIsNone(select_storage(a,{"cloudflare-0":95},6)); self.assertEqual(select_storage(a,{},100).id,"cloudflare-0")
+    def test_priority_and_volume(self):
+        from unittest.mock import patch
+        c=self.config(); c.update({"STORAGE_VOLUME_ENABLED_0":True,"STORAGE_VOLUME_MAX_BYTES_0":4000000000})
+        items=accounts(c)
+        self.assertEqual(select_storage(items,{},10).provider,"CLOUDFLARE")
+        with patch("config_store.volume_has_space",return_value=True):
+            self.assertEqual(select_storage(items,{"cloudflare-0":100},10).provider,"VOLUME")
+        with patch("config_store.volume_has_space",return_value=False):
+            self.assertIsNone(select_storage(items,{"cloudflare-0":100},10))
+        c["STORAGE_VOLUME_MAX_BYTES_0"]=5000000000
+        with self.assertRaises(ValueError): accounts(c)
     def test_zip(self): self.assertEqual(len(validate_zip(archive())),64)
     def test_traversal(self):
         with self.assertRaises(ValueError): validate_zip(archive("../SKILL.md"))

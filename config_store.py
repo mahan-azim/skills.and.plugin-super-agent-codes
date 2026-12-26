@@ -1,9 +1,12 @@
-import os, json, re, io, zipfile, stat, hashlib
+import os, json, re, io, zipfile, stat, hashlib, shutil
 from pathlib import PurePosixPath
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-PROVIDERS = ("CLOUDFLARE", "IBM", "SIA", "ORACLE", "RAILWAY")
+PROVIDERS = ("RAILWAY", "SIA", "IBM", "CLOUDFLARE", "ORACLE", "VOLUME")
+# Prefer dedicated private object storage over the single local disk.
+VOLUME_ROOT = "/data/skills-objects"
+PRIORITIES = {name:(i+1)*10 for i,name in enumerate(PROVIDERS)}
 MAX_ZIP = 16 * 1024**2
 MAX_EXPANDED = 128 * 1024**2
 
@@ -19,6 +22,7 @@ class Account:
     region: str
     node_token: str
     limit: int
+    priority: int = 0
     @property
     def id(self): return f"{self.provider.lower()}-{self.index}"
 
@@ -33,7 +37,7 @@ def load_config():
         if key=="GOOGLE_CLIENT_ID" or key.startswith("STORAGE_"):
             if re.search(r"(?:ENABLED_\d+|ALLOW_MULTIPLE_ACCOUNTS_[A-Z]+)$",key):
                 config[key]=value.lower()=="true"
-            elif re.search(r"MAX_BYTES_\d+$",key): config[key]=int(value)
+            elif re.search(r"(?:MAX_BYTES|PRIORITY)_\d+$",key): config[key]=int(value)
             else: config[key]=value
     return config
 
@@ -45,7 +49,7 @@ def accounts(config):
                          if v is True and (m := re.fullmatch(prefix + r"ENABLED_(\d+)", k)))
         if not indexes: continue
         if indexes != [0]:
-            allowed = provider != "RAILWAY" and config.get("STORAGE_ALLOW_MULTIPLE_ACCOUNTS_"+provider) is True
+            allowed = provider not in ("RAILWAY","VOLUME") and config.get("STORAGE_ALLOW_MULTIPLE_ACCOUNTS_"+provider) is True
             if len(indexes)>1 and not allowed:
                 raise ValueError(f"{provider}: multiple accounts are disabled")
             if not allowed or any(config.get(prefix+f"ACCOUNT_TYPE_{i}") != "paid"
@@ -54,6 +58,13 @@ def accounts(config):
                 raise ValueError(f"{provider}: numbered accounts require legitimate paid accounts and documented provider permission; never stack free quotas")
         for i in indexes:
             def val(name, default=""): return config.get(prefix+f"{name}_{i}", default)
+            priority=val("PRIORITY",PRIORITIES[provider])
+            if type(priority) is not int or not 1<=priority<=1000: raise ValueError("Invalid storage priority")
+            if provider=="VOLUME":
+                limit=val("MAX_BYTES",0)
+                if type(limit) is not int or not 0<limit<=4000000000: raise ValueError("Volume limit must preserve 1 GB of the 5 GB volume")
+                result.append(Account(provider,i,"volume",VOLUME_ROOT,"","","","","",limit,priority))
+                continue
             endpoint = val("ENDPOINT")
             url = urlsplit(endpoint)
             # Railway private networking encrypts traffic between services with WireGuard.
@@ -70,7 +81,7 @@ def accounts(config):
             limit=val("MAX_BYTES",0)
             if type(limit) is not int or limit<=0: raise ValueError(f"{provider}: capacity must be positive")
             a=Account(provider,i,kind,endpoint.rstrip("/"),val("BUCKET"),val("ACCESS_KEY"),
-                      val("SECRET_KEY"),val("REGION","auto"),val("NODE_TOKEN"),limit)
+                      val("SECRET_KEY"),val("REGION","auto"),val("NODE_TOKEN"),limit,priority)
             if any(x.endpoint==a.endpoint and x.bucket==a.bucket for x in result):
                 raise ValueError("duplicate storage destination")
             result.append(a)
@@ -123,5 +134,13 @@ def validate_zip(data):
         raise ValueError("invalid ZIP") from err
     return hashlib.sha256(data).hexdigest()
 
+def volume_has_space(account,size):
+    # Never silently write to ephemeral disk if the Railway mount is missing.
+    try:
+        if not os.path.ismount("/data"): return False
+        return shutil.disk_usage("/data").free >= size + 1000000000
+    except OSError: return False
+
 def select_storage(configured, used, size):
-    return next((a for a in configured if size<=a.limit-used.get(a.id,0)), None)
+    ordered=sorted(configured,key=lambda a:(a.priority or PRIORITIES.get(a.provider,100),a.index))
+    return next((a for a in ordered if size<=a.limit-used.get(a.id,0) and (a.kind!="volume" or volume_has_space(a,size))), None)

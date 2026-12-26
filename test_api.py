@@ -14,7 +14,8 @@ class APITest(unittest.TestCase):
         service.DEV={"auth":str(Path(self.temp.name)/"auth.db"),"skills":str(Path(self.temp.name)/"skills.db")}
         service.ACCOUNTS=[Account("RAILWAY",0,"s3","https://example.test","skills","fake","fake","auto","",1000000)]
         service.CFG={}
-        service.init()
+        with patch.object(service,"s3_client"):
+            service.init()
         with service.tx("auth") as sql:
             for uid in ["A","B"]+[f"U{i}" for i in range(30)]:
                 sql("INSERT INTO users (id,google_subject) VALUES (?,?)",(uid,"subject-"+uid))

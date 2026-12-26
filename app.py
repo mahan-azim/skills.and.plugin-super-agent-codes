@@ -1,7 +1,8 @@
 import os, uuid, contextlib, sqlite3, logging, hashlib, asyncio, time
 from fastapi import FastAPI, Request, Header, HTTPException, Depends
 from fastapi.responses import Response, JSONResponse
-import hmac
+import hmac, re, tempfile
+from pathlib import Path
 from config_store import load_config, accounts, plan_limits, validate_zip, select_storage, MAX_ZIP
 app=FastAPI(title="SuperAgent Skills API",version="0.2.0")
 log=logging.getLogger(__name__)
@@ -9,6 +10,7 @@ CFG=load_config()
 ACCOUNTS=accounts(CFG)
 PLANS=plan_limits(CFG)
 SIA_READY={}
+STORAGE_READY={}
 API_ACCESS_KEY=os.getenv('SKILLS_API_KEY','')
 
 def valid_api_key(key):
@@ -68,6 +70,14 @@ def init():
     for account in ACCOUNTS:
         if account.provider == "SIA":
             SIA_READY[account.id] = ensure_sia_bucket(account)
+            STORAGE_READY[account.id] = SIA_READY[account.id]
+        elif account.kind=="s3":
+            try:
+                s3_client(account,timeout=3).head_bucket(Bucket=account.bucket)
+                STORAGE_READY[account.id]=True
+            except Exception:
+                STORAGE_READY[account.id]=False
+                log.warning("STORAGE_NOT_READY %s",account.id)
 
 def s3_client(account, timeout=10):
     import boto3
@@ -130,6 +140,28 @@ def guard_owner(sql,skill_id,uid):
     if not row or row["owner"]!=uid: raise HTTPException(404,"Skill not found")
 
 def backend(account,key,method,data=None):
+    if account.kind=="volume":
+        # Only the dedicated API volume; never the S3d or database volumes.
+        if not os.path.ismount("/data") or not re.fullmatch(r"skills/[0-9a-f-]{36}\.zip",key):
+            raise RuntimeError("Storage volume unavailable")
+        root=Path(account.endpoint)
+        if root.is_symlink(): raise RuntimeError("Invalid storage directory")
+        root.mkdir(mode=0o700,parents=False,exist_ok=True)
+        dest=root/key.split("/")[-1]
+        if dest.is_symlink(): raise RuntimeError("Invalid object path")
+        if method=="PUT":
+            with tempfile.NamedTemporaryFile(dir=root,delete=False) as handle:
+                temp=Path(handle.name)
+                try:
+                    handle.write(data); handle.flush(); os.fsync(handle.fileno())
+                except Exception:
+                    temp.unlink(missing_ok=True); raise
+            try: os.replace(temp,dest)
+            finally: temp.unlink(missing_ok=True)
+            return
+        if method=="GET":
+            with dest.open("rb") as handle: return handle.read(MAX_ZIP+1)
+        raise ValueError("Unsupported storage operation")
     if account.kind=="node":
         import requests
         response=requests.request(method,account.endpoint+"/objects/"+key,headers={"Authorization":"Bearer "+account.node_token},data=data,timeout=(10,60),allow_redirects=False,stream=method=="GET")
@@ -209,7 +241,7 @@ def store_version(uid,name,data,digest,skill_id):
             if existing["state"]!="ready" or existing["size_bytes"]!=size: raise HTTPException(503,"Upload unavailable")
         else:
             rows=sql("SELECT provider,COALESCE(SUM(size_bytes),0) AS n FROM objects GROUP BY provider").fetchall()
-            account=select_storage([a for a in ACCOUNTS if a.provider!="SIA" or SIA_READY.get(a.id,False)],{r["provider"]:r["n"] for r in rows},size)
+            account=select_storage([a for a in ACCOUNTS if a.kind!="s3" or STORAGE_READY.get(a.id,False)],{r["provider"]:r["n"] for r in rows},size)
             if account is None: raise HTTPException(503,"No storage capacity configured")
             sql("INSERT INTO objects(sha256,provider,object_key,size_bytes,state) VALUES (?,?,?,?,?)",(digest,account.id,key,size,"pending"))
         if skill_id:
