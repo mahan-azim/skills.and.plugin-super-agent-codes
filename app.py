@@ -1,5 +1,5 @@
 import os, uuid, contextlib, sqlite3, logging
-from fastapi import FastAPI, UploadFile, File, Form, Header, HTTPException, Depends
+from fastapi import FastAPI, Request, Header, HTTPException, Depends
 from fastapi.responses import Response
 from config_store import load_config, accounts, plan_limits, validate_zip, select_storage, MAX_ZIP
 app=FastAPI(title="SuperAgent Skills API",version="0.1.0")
@@ -99,11 +99,18 @@ def list_skills(tab:str="public",uid=Depends(user)):
         return [dict(r) for r in rows]
 
 @app.post("/v1/skills")
-async def upload(name:str=Form(...),file:UploadFile=File(...),skill_id:str|None=Form(None),uid=Depends(user)):
+async def upload(request:Request,name:str,skill_id:str|None=None,uid=Depends(user)):
     import asyncio
     name=name.strip()
     if not name or len(name)>100: raise HTTPException(400,"Invalid skill name")
-    data=await file.read(MAX_ZIP+1)
+    if request.headers.get("content-type","").split(";")[0] not in ("application/zip","application/octet-stream"):
+        raise HTTPException(415,"Expected a ZIP body")
+    chunks=[]; total=0
+    async for chunk in request.stream():
+        total+=len(chunk)
+        if total>MAX_ZIP: raise HTTPException(413,"ZIP size limit")
+        chunks.append(chunk)
+    data=b"".join(chunks)
     try: digest=await asyncio.to_thread(validate_zip,data)
     except ValueError as err: raise HTTPException(400,str(err))
     return await asyncio.to_thread(store_version,uid,name,data,digest,skill_id)

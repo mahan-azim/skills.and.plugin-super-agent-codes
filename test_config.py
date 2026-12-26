@@ -2,7 +2,7 @@ import unittest, io, zipfile
 from config_store import *
 def archive(name="SKILL.md",content="---\nname: test\ndescription: Tests\n---\nSafe"):
     buf=io.BytesIO()
-    with zipfile.ZipFile(buf,"w") as z: z.writestr(name,content)
+    with zipfile.ZipFile(buf,"w") as z: z.writestr(zipfile.ZipInfo(name,(2020,1,1,0,0,0)),content)
     return buf.getvalue()
 class ConfigTests(unittest.TestCase):
     def config(self):
