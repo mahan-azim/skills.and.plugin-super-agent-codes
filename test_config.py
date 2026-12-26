@@ -1,0 +1,25 @@
+import unittest, io, zipfile
+from config_store import *
+def archive(name="SKILL.md",content="---\nname: test\ndescription: Tests\n---\nSafe"):
+    buf=io.BytesIO()
+    with zipfile.ZipFile(buf,"w") as z: z.writestr(name,content)
+    return buf.getvalue()
+class ConfigTests(unittest.TestCase):
+    def config(self):
+        return {"STORAGE_CLOUDFLARE_ENABLED_0":True,"STORAGE_CLOUDFLARE_ENDPOINT_0":"https://storage.example","STORAGE_CLOUDFLARE_BUCKET_0":"skills","STORAGE_CLOUDFLARE_ACCESS_KEY_0":"fake","STORAGE_CLOUDFLARE_SECRET_KEY_0":"fake","STORAGE_CLOUDFLARE_MAX_BYTES_0":100}
+    def test_default_off(self): self.assertEqual(accounts({}),[])
+    def test_single(self): self.assertEqual(accounts(self.config())[0].id,"cloudflare-0")
+    def test_multi_denied(self):
+        c=self.config(); c["STORAGE_CLOUDFLARE_ENABLED_1"]=True
+        with self.assertRaises(ValueError): accounts(c)
+        c["STORAGE_ALLOW_MULTIPLE_ACCOUNTS_CLOUDFLARE"]=True
+        with self.assertRaises(ValueError): accounts(c)
+    def test_limits(self):
+        a=accounts(self.config()); self.assertIsNone(select_storage(a,{"cloudflare-0":95},6)); self.assertEqual(select_storage(a,{},100).id,"cloudflare-0")
+    def test_zip(self): self.assertEqual(len(validate_zip(archive())),64)
+    def test_traversal(self):
+        with self.assertRaises(ValueError): validate_zip(archive("../SKILL.md"))
+    def test_no_manifest(self):
+        with self.assertRaises(ValueError): validate_zip(archive("README.md"))
+    def test_plan(self): self.assertEqual(plan_limits({})["free"],104857600)
+if __name__=="__main__": unittest.main()

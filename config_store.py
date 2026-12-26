@@ -1,0 +1,117 @@
+import os, json, re, io, zipfile, stat, hashlib
+from pathlib import PurePosixPath
+from dataclasses import dataclass
+from urllib.parse import urlsplit
+
+PROVIDERS = ("CLOUDFLARE", "IBM", "SIA", "ORACLE", "RAILWAY")
+MAX_ZIP = 16 * 1024**2
+MAX_EXPANDED = 128 * 1024**2
+
+@dataclass(frozen=True)
+class Account:
+    provider: str
+    index: int
+    kind: str
+    endpoint: str
+    bucket: str
+    access_key: str
+    secret_key: str
+    region: str
+    node_token: str
+    limit: int
+    @property
+    def id(self): return f"{self.provider.lower()}-{self.index}"
+
+def load_config():
+    raw = os.getenv("SKILLS_CONFIG_JSON")
+    if raw: return json.loads(raw)
+    path = os.getenv("SKILLS_CONFIG_PATH")
+    if path:
+        with open(path, encoding="utf-8") as file: return json.load(file)
+    return {}
+
+def accounts(config):
+    result = []
+    for provider in PROVIDERS:
+        prefix = f"STORAGE_{provider}_"
+        indexes = sorted(int(m.group(1)) for k,v in config.items()
+                         if v is True and (m := re.fullmatch(prefix + r"ENABLED_(\d+)", k)))
+        if not indexes: continue
+        if indexes != [0]:
+            allowed = provider != "RAILWAY" and config.get("STORAGE_ALLOW_MULTIPLE_ACCOUNTS_"+provider) is True
+            if len(indexes)>1 and not allowed:
+                raise ValueError(f"{provider}: multiple accounts are disabled")
+            if not allowed or any(config.get(prefix+f"ACCOUNT_TYPE_{i}") != "paid"
+                                  or not config.get(prefix+f"MULTI_ACCOUNT_APPROVAL_{i}")
+                                  for i in indexes):
+                raise ValueError(f"{provider}: numbered accounts require legitimate paid accounts and documented provider permission; never stack free quotas")
+        for i in indexes:
+            def val(name, default=""): return config.get(prefix+f"{name}_{i}", default)
+            endpoint = val("ENDPOINT")
+            url = urlsplit(endpoint)
+            if url.scheme != "https" or not url.hostname or url.username or url.password or url.query or url.fragment:
+                raise ValueError(f"{provider}: HTTPS endpoint required")
+            kind=val("TYPE","s3")
+            if kind not in ("s3","node") or (provider!="ORACLE" and kind=="node"):
+                raise ValueError(f"{provider}: invalid storage type")
+            if kind=="s3" and not all((val("BUCKET"),val("ACCESS_KEY"),val("SECRET_KEY"))):
+                raise ValueError(f"{provider}: missing S3 credentials")
+            if kind=="node" and len(val("NODE_TOKEN"))<32: raise ValueError("Oracle node token required")
+            limit=val("MAX_BYTES",0)
+            if type(limit) is not int or limit<=0: raise ValueError(f"{provider}: capacity must be positive")
+            a=Account(provider,i,kind,endpoint.rstrip("/"),val("BUCKET"),val("ACCESS_KEY"),
+                      val("SECRET_KEY"),val("REGION","auto"),val("NODE_TOKEN"),limit)
+            if any(x.endpoint==a.endpoint and x.bucket==a.bucket for x in result):
+                raise ValueError("duplicate storage destination")
+            result.append(a)
+    return result
+
+def plan_limits(config):
+    raw=config.get("PLANS",[{"id":"free","enabled":True,"quota_bytes":104857600}])
+    enabled={}
+    for p in raw:
+        if p.get("enabled") is True:
+            if not isinstance(p.get("id"),str) or type(p.get("quota_bytes")) is not int or p["quota_bytes"]<=0:
+                raise ValueError("invalid plan")
+            enabled[p["id"]]=p["quota_bytes"]
+    if "free" not in enabled: raise ValueError("free plan missing")
+    return enabled
+
+def validate_zip(data):
+    if not data or len(data)>MAX_ZIP: raise ValueError("ZIP size limit")
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            seen=set(); manifest=[]; total=0
+            if len(z.infolist())>500: raise ValueError("too many entries")
+            for f in z.infolist():
+                name=f.filename
+                p=PurePosixPath(name)
+                if (not name or name.startswith("/") or "\\" in name or ":" in name or
+                    ".." in p.parts or any(ord(c)<32 for c in name) or
+                    stat.S_ISLNK(f.external_attr>>16) or f.flag_bits&1):
+                    raise ValueError("unsafe archive entry")
+                normalized=str(p).casefold()
+                if normalized in seen: raise ValueError("duplicate archive entry")
+                seen.add(normalized)
+                if f.is_dir(): continue
+                total += f.file_size
+                if total>MAX_EXPANDED: raise ValueError("expanded ZIP size limit")
+                if p.name=="SKILL.md": manifest.append(f)
+                # Read only; never extract or run code. Validate CRC and actual size.
+                read=0
+                with z.open(f) as stream:
+                    while chunk:=stream.read(65536):
+                        read+=len(chunk)
+                        if read>f.file_size or read>MAX_EXPANDED: raise ValueError("invalid expanded size")
+                if read!=f.file_size: raise ValueError("invalid archive")
+            if len(manifest)!=1 or len(PurePosixPath(manifest[0].filename).parts)>2 or manifest[0].file_size>65536:
+                raise ValueError("exactly one root SKILL.md required")
+            text=z.read(manifest[0]).decode("utf-8")
+            if not text.startswith("---") or not re.search(r"(?m)^name\s*:",text) or not re.search(r"(?m)^description\s*:",text):
+                raise ValueError("SKILL.md metadata required")
+    except (zipfile.BadZipFile,RuntimeError,UnicodeError,NotImplementedError) as err:
+        raise ValueError("invalid ZIP") from err
+    return hashlib.sha256(data).hexdigest()
+
+def select_storage(configured, used, size):
+    return next((a for a in configured if size<=a.limit-used.get(a.id,0)), None)
