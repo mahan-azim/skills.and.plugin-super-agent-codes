@@ -24,11 +24,18 @@ class Account:
 
 def load_config():
     raw = os.getenv("SKILLS_CONFIG_JSON")
-    if raw: return json.loads(raw)
     path = os.getenv("SKILLS_CONFIG_PATH")
-    if path:
-        with open(path, encoding="utf-8") as file: return json.load(file)
-    return {}
+    if raw: config=json.loads(raw)
+    elif path:
+        with open(path, encoding="utf-8") as file: config=json.load(file)
+    else: config={}
+    for key,value in os.environ.items():
+        if key=="GOOGLE_CLIENT_ID" or key.startswith("STORAGE_"):
+            if re.search(r"(?:ENABLED_\d+|ALLOW_MULTIPLE_ACCOUNTS_[A-Z]+)$",key):
+                config[key]=value.lower()=="true"
+            elif re.search(r"MAX_BYTES_\d+$",key): config[key]=int(value)
+            else: config[key]=value
+    return config
 
 def accounts(config):
     result = []

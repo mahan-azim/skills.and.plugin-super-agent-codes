@@ -1,24 +1,24 @@
-# SuperAgent Skills cloud service
-
-Early implementation, source code only. No user files or secrets belong in this public repository.
-The local SuperAgent desktop client and real provider accounts are not connected yet.
-
-## Storage
-Five optional backends: Cloudflare R2, IBM COS (S3 HMAC), Sia (trusted HTTPS s3d gateway), Oracle (private storage node running on the VM), and Railway Bucket (S3). All are disabled by default.
-Provider limits in config.example.json are conservative planning values; Oracle 150 GB data disk plus its 50 GB boot volume. Actual free entitlement, sign-up, availability, recurring limits and costs must be verified before enabling. Railway Bucket is billed by usage. No promised free capacity.
-Set numbered fields such as STORAGE_CLOUDFLARE_ENABLED_0. Four STORAGE_ALLOW_MULTIPLE_ACCOUNTS_* flags default false. Additional numbered destinations require explicit flag, legitimate paid accounts and documented provider authorization; this must not be used to circumvent free quotas. Allocation uses configured capacity, not automatic failover on ambiguous writes. No paid plan is enabled without further setup.
-Do not recycle existing provider IDs with a different endpoint/bucket; stored records refer to them.
-
-## Deploy
-1. Create a separate PostgreSQL database and set DATABASE_URL securely in Railway. Do not copy secrets into Git.
-2. Copy config.example.json into a private config.json or set SKILLS_CONFIG_JSON in the server's environment (never in a frontend or public repository). Set Google OAuth client ID, and the credentials for each authorized bucket/gateway. For Sia deploy the official s3d gateway behind authenticated HTTPS. For Oracle optionally deploy storage_node:app on the VM with a private disk, TLS and SKILLS_NODE_TOKEN (32+ random characters); SKILLS_NODE_ROOT must be a persistent path.
-3. Build the Dockerfile (PORT is supplied by Railway). For dev only, set SKILLS_DEV_SQLITE to a local temporary database and run uvicorn app:app.
-4. GET /health shows configuration availability only, not connectivity. Test provider PUT/GET and auth using harmless test packages before real uploads.
+# SuperAgent Skills cloud service (0.2)
+Independent API; no user files or secrets in this public repo.
+- Auth PostgreSQL: opaque user ID, verified Google subject, plan.
+- Skills PostgreSQL: skills, unique SHA-256 objects, versions, user-to-skill install/access relationships. Thirty installations reference one object; no copying.
+- Storage: Cloudflare R2, IBM S3 HMAC, Sia trusted HTTPS s3d, Oracle private node, Railway Bucket. All disabled by default; real capacity, pricing and eligibility require verification.
+- Config: config.example.json outside repo or SKILLS_CONFIG_JSON. Individual STORAGE_* and GOOGLE_CLIENT_ID server environment variables override JSON. Four multi-account flags default false; additional numbered destinations require legitimate paid accounts and documented provider permission, never free-quota stacking.
+- Set AUTH_DATABASE_URL and SKILLS_DATABASE_URL using references to separate Railway PostgreSQL services. Use separate SKILLS_DEV_AUTH_SQLITE / SKILLS_DEV_CATALOG_SQLITE only for local testing.
+- For Oracle deploy storage_node:app on VM behind TLS with SKILLS_NODE_TOKEN (random 32+ chars) and persistent SKILLS_NODE_ROOT. For Sia deploy official s3d behind TLS. Do not expose provider credentials to users.
+- Set Google OAuth client ID for verified ID tokens. Do not store passwords or tokens. See /health for configuration only, not connectivity.
+- Five configurable plan slots; free only enabled. No billing yet.
 
 ## API
-Google ID token Bearer auth (verified server-side with configured audience; subject is the owner identity). POST /v1/skills (name query parameter, optional skill_id query parameter, raw application/zip body) saves a new private ZIP version. POST /v1/skills/{id}/visibility?public=true&confirm=true explicitly publishes; false makes private. GET /v1/skills?tab=public|my-public|my-private lists authorized packages; GET /v1/skills/{id}/download verifies digest. Installed remains local to desktop until sync is built. GET /v1/plans returns enabled plan caps; five configurable slots with free only enabled; payment and user plan management intentionally not implemented.
-No script execution, archive extraction, automatic external instructions, or credentials in downloaded skills. Publish only after local review; add moderation, abuse/rate limits, backups, audit, pagination, pending-upload reconciliation, and integration tests before public production use.
-User quota counts all versions. Pending uploads reserve capacity; administrator reconciliation is required after uncertain failure. No silent auto replay.
- 
-## Tests
-python -m unittest -v test_config
+GET /v1/me, GET /v1/plans, GET /v1/skills?tab=public|installed|my-public|my-private.
+POST /v1/skills?name=test&skill_id=optional with raw application/zip body.
+POST /v1/skills/{id}/visibility?public=true&confirm=true explicitly makes public; private is default. New versions revert to private for review.
+PUT /v1/skills/{id}/installation, DELETE /v1/skills/{id}/installation (never deletes shared file).
+PUT /v1/skills/{id}/access/{user_id}?allowed=true&confirm=true owner-only grant/revoke.
+GET /v1/skills/{id}/download, owner/public/grantee only, checks SHA-256.
+No archive extraction, automatic script execution, or implicit permission changes.
+All versions count toward owner quota once per unique hash; installs do not consume additional object capacity.
+Pending uploads reserve capacity; administrator reconciliation required for ambiguous outcomes, no automatic retry.
+Before public release, implement moderation, rate limiting, backup, account deletion and pending-object reconciliation, and test real OAuth/provider/DB access. Desktop UI integration and official Skill Creator package installation still pending.
+
+python -m unittest -v test_config test_api

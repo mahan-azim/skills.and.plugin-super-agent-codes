@@ -1,30 +1,30 @@
-import os, uuid, contextlib, sqlite3, logging
+import os, uuid, contextlib, sqlite3, logging, hashlib, asyncio
 from fastapi import FastAPI, Request, Header, HTTPException, Depends
 from fastapi.responses import Response
 from config_store import load_config, accounts, plan_limits, validate_zip, select_storage, MAX_ZIP
-app=FastAPI(title="SuperAgent Skills API",version="0.1.0")
+app=FastAPI(title="SuperAgent Skills API",version="0.2.0")
 log=logging.getLogger(__name__)
 CFG=load_config()
 ACCOUNTS=accounts(CFG)
 PLANS=plan_limits(CFG)
-DB=os.getenv("DATABASE_URL","")
-DEV=os.getenv("SKILLS_DEV_SQLITE","")
-if not DB and not DEV: log.warning("Database not configured; API will fail closed")
+DB={"auth":os.getenv("AUTH_DATABASE_URL",""),"skills":os.getenv("SKILLS_DATABASE_URL","")}
+DEV={"auth":os.getenv("SKILLS_DEV_AUTH_SQLITE",""),"skills":os.getenv("SKILLS_DEV_CATALOG_SQLITE","")}
 
 @contextlib.contextmanager
-def tx(lock=False):
-    if DB:
+def tx(kind="skills",lock=False):
+    dsn=DB[kind]
+    if dsn:
         import psycopg
         from psycopg.rows import dict_row
-        conn=psycopg.connect(DB,row_factory=dict_row)
-    elif DEV:
-        conn=sqlite3.connect(DEV); conn.row_factory=sqlite3.Row
+        conn=psycopg.connect(dsn,row_factory=dict_row)
+    elif DEV[kind]:
+        conn=sqlite3.connect(DEV[kind]); conn.row_factory=sqlite3.Row
     else: raise HTTPException(503,"Database is not configured")
     try:
         if lock:
-            if DB: conn.execute("SELECT pg_advisory_xact_lock(27012027)")
+            if dsn: conn.execute("SELECT pg_advisory_xact_lock(27012027)")
             else: conn.execute("BEGIN IMMEDIATE")
-        yield lambda query,args=(): conn.execute(query.replace("?","%s") if DB else query,args)
+        yield lambda query,args=(): conn.execute(query.replace("?","%s") if dsn else query,args)
         conn.commit()
     except Exception:
         conn.rollback(); raise
@@ -32,12 +32,19 @@ def tx(lock=False):
 
 @app.on_event("startup")
 def init():
-    if not DB and not DEV: return
+    if not all(DB[k] or DEV[k] for k in DB): return
+    if (DB["auth"] and DB["auth"]==DB["skills"]) or (DEV["auth"] and DEV["auth"]==DEV["skills"]):
+        raise RuntimeError("Two separate databases are required")
+    with tx("auth") as sql:
+        sql("""CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, google_subject TEXT NOT NULL UNIQUE, plan TEXT NOT NULL DEFAULT 'free')""")
     with tx() as sql:
-        sql("""CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, plan TEXT NOT NULL DEFAULT 'free')""")
-        sql("""CREATE TABLE IF NOT EXISTS skills (id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES users(id), name TEXT NOT NULL, visibility TEXT NOT NULL DEFAULT 'private')""")
-        sql("""CREATE TABLE IF NOT EXISTS versions (id TEXT PRIMARY KEY, skill_id TEXT NOT NULL REFERENCES skills(id), version INTEGER NOT NULL, provider TEXT NOT NULL, object_key TEXT NOT NULL UNIQUE, size_bytes BIGINT NOT NULL, sha256 TEXT NOT NULL, state TEXT NOT NULL, UNIQUE(skill_id,version))""")
- 
+        sql("""CREATE TABLE IF NOT EXISTS skills (id TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL, visibility TEXT NOT NULL DEFAULT 'private')""")
+        sql("""CREATE TABLE IF NOT EXISTS objects (sha256 TEXT PRIMARY KEY, provider TEXT NOT NULL, object_key TEXT NOT NULL UNIQUE, size_bytes BIGINT NOT NULL, state TEXT NOT NULL)""")
+        sql("""CREATE TABLE IF NOT EXISTS versions (id TEXT PRIMARY KEY, skill_id TEXT NOT NULL REFERENCES skills(id), version INTEGER NOT NULL, sha256 TEXT NOT NULL REFERENCES objects(sha256), UNIQUE(skill_id,version))""")
+        sql("""CREATE TABLE IF NOT EXISTS skill_access (skill_id TEXT NOT NULL REFERENCES skills(id), user_id TEXT NOT NULL, installed INTEGER NOT NULL DEFAULT 0, granted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(skill_id,user_id))""")
+        sql("CREATE INDEX IF NOT EXISTS skill_access_user_idx ON skill_access(user_id)")
+        sql("CREATE INDEX IF NOT EXISTS versions_hash_idx ON versions(sha256)")
+
 def user(authorization: str=Header(default="")):
     client=CFG.get("GOOGLE_CLIENT_ID")
     if not client: raise HTTPException(503,"Google sign-in is not configured")
@@ -47,11 +54,28 @@ def user(authorization: str=Header(default="")):
         from google.auth.transport import requests
         ident=id_token.verify_oauth2_token(authorization[7:],requests.Request(),client)
         if ident.get("email_verified") is not True or not ident.get("sub"): raise ValueError()
-        uid="google:"+ident["sub"]
+        subject=ident["sub"]
     except Exception: raise HTTPException(401,"Invalid Google login")
-    with tx() as sql:
-        sql("INSERT INTO users (id) VALUES (?) ON CONFLICT(id) DO NOTHING",(uid,))
-    return uid
+    with tx("auth",lock=True) as sql:
+        sql("INSERT INTO users (id,google_subject) VALUES (?,?) ON CONFLICT(google_subject) DO NOTHING",(str(uuid.uuid4()),subject))
+        return sql("SELECT id FROM users WHERE google_subject=?",(subject,)).fetchone()["id"]
+
+def get_plan(uid):
+    with tx("auth") as sql:
+        row=sql("SELECT plan FROM users WHERE id=?",(uid,)).fetchone()
+        if not row: raise HTTPException(401,"Account not found")
+        return row["plan"]
+
+def can_access(sql,skill_id,uid):
+    row=sql("SELECT owner,visibility FROM skills WHERE id=?",(skill_id,)).fetchone()
+    if not row: return False
+    if row["owner"]==uid or row["visibility"]=="public": return True
+    grant=sql("SELECT granted FROM skill_access WHERE skill_id=? AND user_id=?",(skill_id,uid)).fetchone()
+    return bool(grant and grant["granted"])
+
+def guard_owner(sql,skill_id,uid):
+    row=sql("SELECT owner FROM skills WHERE id=?",(skill_id,)).fetchone()
+    if not row or row["owner"]!=uid: raise HTTPException(404,"Skill not found")
 
 def backend(account,key,method,data=None):
     if account.kind=="node":
@@ -78,9 +102,15 @@ def backend(account,key,method,data=None):
         try: return body.read(MAX_ZIP+1)
         finally: body.close()
 
+
 @app.get("/health")
 def health():
-    return {"ok":True,"database_configured":bool(DB or DEV),"auth_configured":bool(CFG.get("GOOGLE_CLIENT_ID")),"storage_configured":len(ACCOUNTS)}
+    return {"ok":True,"auth_database_configured":bool(DB["auth"] or DEV["auth"]),"skills_database_configured":bool(DB["skills"] or DEV["skills"]),"auth_configured":bool(CFG.get("GOOGLE_CLIENT_ID")),"storage_configured":len(ACCOUNTS)}
+
+@app.get("/v1/me")
+def me(uid=Depends(user)):
+    plan=get_plan(uid)
+    return {"id":uid,"plan":plan,"quota_bytes":PLANS.get(plan,0)}
 
 @app.get("/v1/plans")
 def plans(uid=Depends(user)):
@@ -88,19 +118,18 @@ def plans(uid=Depends(user)):
 
 @app.get("/v1/skills")
 def list_skills(tab:str="public",uid=Depends(user)):
-    # Installed is device-local until the desktop sync client is built.
     filters={"public":("s.visibility='public'",()),"my-public":("s.owner=? AND s.visibility='public'",(uid,)),
-             "my-private":("s.owner=? AND s.visibility='private'",(uid,))}
+             "my-private":("s.owner=? AND s.visibility='private'",(uid,)),
+             "installed":("EXISTS (SELECT 1 FROM skill_access a WHERE a.skill_id=s.id AND a.user_id=? AND a.installed=1) AND (s.owner=? OR s.visibility='public' OR EXISTS (SELECT 1 FROM skill_access g WHERE g.skill_id=s.id AND g.user_id=? AND g.granted=1))",(uid,uid,uid))}
     if tab not in filters: raise HTTPException(400,"Unknown tab")
     where,args=filters[tab]
     with tx() as sql:
-        rows=sql("SELECT s.id,s.name,s.visibility,v.version,v.size_bytes,v.sha256 FROM skills s JOIN versions v ON v.skill_id=s.id WHERE "+where+
-                 " AND v.state='ready' AND v.version=(SELECT MAX(x.version) FROM versions x WHERE x.skill_id=s.id AND x.state='ready') ORDER BY s.name LIMIT 500",args).fetchall()
+        rows=sql("SELECT s.id,s.name,s.visibility,v.version,o.size_bytes,o.sha256 FROM skills s JOIN versions v ON v.skill_id=s.id JOIN objects o ON o.sha256=v.sha256 WHERE "+where+
+                 " AND o.state='ready' AND v.version=(SELECT MAX(x.version) FROM versions x JOIN objects y ON y.sha256=x.sha256 WHERE x.skill_id=s.id AND y.state='ready') ORDER BY s.name LIMIT 500",args).fetchall()
         return [dict(r) for r in rows]
 
 @app.post("/v1/skills")
 async def upload(request:Request,name:str,skill_id:str|None=None,uid=Depends(user)):
-    import asyncio
     name=name.strip()
     if not name or len(name)>100: raise HTTPException(400,"Invalid skill name")
     if request.headers.get("content-type","").split(";")[0] not in ("application/zip","application/octet-stream"):
@@ -118,50 +147,78 @@ async def upload(request:Request,name:str,skill_id:str|None=None,uid=Depends(use
 def store_version(uid,name,data,digest,skill_id):
     size=len(data)
     vid=str(uuid.uuid4()); key="skills/"+vid+".zip"
+    quota=PLANS.get(get_plan(uid),0)
+    account=None
     with tx(lock=True) as sql:
-        plan=sql("SELECT plan FROM users WHERE id=?",(uid,)).fetchone()["plan"]
-        quota=PLANS.get(plan,0)
-        used=sql("SELECT COALESCE(SUM(v.size_bytes),0) AS n FROM versions v JOIN skills s ON s.id=v.skill_id WHERE s.owner=?",(uid,)).fetchone()["n"]
-        if size+used>quota: raise HTTPException(413,"User quota exceeded")
-        rows=sql("SELECT provider,COALESCE(SUM(size_bytes),0) AS n FROM versions GROUP BY provider").fetchall()
-        account=select_storage(ACCOUNTS,{r["provider"]:r["n"] for r in rows},size)
-        if account is None: raise HTTPException(503,"No storage capacity configured")
+        if skill_id: guard_owner(sql,skill_id,uid)
+        used=sql("SELECT COALESCE(SUM(o.size_bytes),0) AS n FROM objects o WHERE EXISTS (SELECT 1 FROM versions v JOIN skills s ON s.id=v.skill_id WHERE v.sha256=o.sha256 AND s.owner=?)",(uid,)).fetchone()["n"]
+        owned=sql("SELECT COUNT(*) AS n FROM versions v JOIN skills s ON s.id=v.skill_id WHERE v.sha256=? AND s.owner=?",(digest,uid)).fetchone()["n"]
+        if used+(0 if owned else size)>quota: raise HTTPException(413,"User quota exceeded")
+        existing=sql("SELECT state,size_bytes FROM objects WHERE sha256=?",(digest,)).fetchone()
+        if existing:
+            if existing["state"]!="ready" or existing["size_bytes"]!=size: raise HTTPException(503,"Upload unavailable")
+        else:
+            rows=sql("SELECT provider,COALESCE(SUM(size_bytes),0) AS n FROM objects GROUP BY provider").fetchall()
+            account=select_storage(ACCOUNTS,{r["provider"]:r["n"] for r in rows},size)
+            if account is None: raise HTTPException(503,"No storage capacity configured")
+            sql("INSERT INTO objects(sha256,provider,object_key,size_bytes,state) VALUES (?,?,?,?,?)",(digest,account.id,key,size,"pending"))
         if skill_id:
-            skill=sql("SELECT owner,visibility FROM skills WHERE id=?",(skill_id,)).fetchone()
-            if not skill or skill["owner"]!=uid: raise HTTPException(404,"Skill not found")
-            # Publishing applies to a reviewed version, not future unreviewed content.
             sql("UPDATE skills SET visibility='private',name=? WHERE id=?",(name,skill_id))
         else:
             skill_id=str(uuid.uuid4())
             sql("INSERT INTO skills(id,owner,name) VALUES (?,?,?)",(skill_id,uid,name))
         version=sql("SELECT COALESCE(MAX(version),0) AS n FROM versions WHERE skill_id=?",(skill_id,)).fetchone()["n"]+1
-        sql("INSERT INTO versions(id,skill_id,version,provider,object_key,size_bytes,sha256,state) VALUES (?,?,?,?,?,?,?,?)",(vid,skill_id,version,account.id,key,size,digest,"pending"))
-    try: backend(account,key,"PUT",data)
-    except Exception:
-        # Keep reservation; unknown upstream outcome must be reconciled, never blindly retried.
-        log.warning("Upload requires reconciliation: %s",vid)
-        raise HTTPException(503,"Upload outcome uncertain; contact administrator before retry")
-    with tx() as sql: sql("UPDATE versions SET state='ready' WHERE id=?",(vid,))
+        sql("INSERT INTO versions(id,skill_id,version,sha256) VALUES (?,?,?,?)",(vid,skill_id,version,digest))
+    if account:
+        try: backend(account,key,"PUT",data)
+        except Exception:
+            log.warning("Upload requires reconciliation: %s",vid)
+            raise HTTPException(503,"Upload outcome uncertain; contact administrator before retry")
+        with tx() as sql: sql("UPDATE objects SET state='ready' WHERE sha256=?",(digest,))
     return {"id":skill_id,"version":version,"sha256":digest,"visibility":"private"}
 
 @app.post("/v1/skills/{skill_id}/visibility")
 def visibility(skill_id:str,public:bool=False,confirm:bool=False,uid=Depends(user)):
     if public and not confirm: raise HTTPException(400,"Explicit publish confirmation required")
     with tx(lock=True) as sql:
-        row=sql("SELECT owner FROM skills WHERE id=?",(skill_id,)).fetchone()
-        if not row or row["owner"]!=uid: raise HTTPException(404,"Skill not found")
-        if public and sql("SELECT COUNT(*) AS n FROM versions WHERE skill_id=? AND state <> 'ready'",(skill_id,)).fetchone()["n"]:
+        guard_owner(sql,skill_id,uid)
+        if public and sql("SELECT COUNT(*) AS n FROM versions v JOIN objects o ON o.sha256=v.sha256 WHERE v.skill_id=? AND o.state <> 'ready'",(skill_id,)).fetchone()["n"]:
             raise HTTPException(409,"Pending upload must be resolved first")
         value="public" if public else "private"
         sql("UPDATE skills SET visibility=? WHERE id=?",(value,skill_id))
     return {"visibility":value}
 
+@app.put("/v1/skills/{skill_id}/installation")
+def install(skill_id:str,uid=Depends(user)):
+    with tx(lock=True) as sql:
+        if not can_access(sql,skill_id,uid): raise HTTPException(404,"Skill not found")
+        if not sql("SELECT COUNT(*) AS n FROM versions v JOIN objects o ON o.sha256=v.sha256 WHERE v.skill_id=? AND o.state='ready'",(skill_id,)).fetchone()["n"]:
+            raise HTTPException(409,"Skill not ready")
+        sql("INSERT INTO skill_access(skill_id,user_id,installed) VALUES (?,?,1) ON CONFLICT(skill_id,user_id) DO UPDATE SET installed=1",(skill_id,uid))
+    return {"installed":True}
+
+@app.delete("/v1/skills/{skill_id}/installation")
+def uninstall(skill_id:str,uid=Depends(user)):
+    with tx(lock=True) as sql:
+        sql("UPDATE skill_access SET installed=0 WHERE skill_id=? AND user_id=?",(skill_id,uid))
+    return {"installed":False}
+
+@app.put("/v1/skills/{skill_id}/access/{target}")
+def grant(skill_id:str,target:str,allowed:bool=False,confirm:bool=False,uid=Depends(user)):
+    if not confirm: raise HTTPException(400,"Confirmation required")
+    with tx("auth") as sql:
+        if not sql("SELECT id FROM users WHERE id=?",(target,)).fetchone(): raise HTTPException(404,"Account not found")
+    with tx(lock=True) as sql:
+        guard_owner(sql,skill_id,uid)
+        sql("INSERT INTO skill_access(skill_id,user_id,granted) VALUES (?,?,?) ON CONFLICT(skill_id,user_id) DO UPDATE SET granted=?",(skill_id,target,int(allowed),int(allowed)))
+    return {"allowed":allowed}
+
 @app.get("/v1/skills/{skill_id}/download")
 def download(skill_id:str,uid=Depends(user)):
-    import hashlib
     with tx() as sql:
-        row=sql("SELECT s.owner,s.visibility,v.provider,v.object_key,v.size_bytes,v.sha256 FROM skills s JOIN versions v ON v.skill_id=s.id WHERE s.id=? AND v.state='ready' ORDER BY v.version DESC LIMIT 1",(skill_id,)).fetchone()
-        if not row or (row["owner"]!=uid and row["visibility"]!="public"): raise HTTPException(404,"Skill not found")
+        if not can_access(sql,skill_id,uid): raise HTTPException(404,"Skill not found")
+        row=sql("SELECT o.provider,o.object_key,o.size_bytes,o.sha256 FROM versions v JOIN objects o ON o.sha256=v.sha256 WHERE v.skill_id=? AND o.state='ready' ORDER BY v.version DESC LIMIT 1",(skill_id,)).fetchone()
+        if not row: raise HTTPException(404,"Skill not found")
     account=next((x for x in ACCOUNTS if x.id==row["provider"]),None)
     if not account: raise HTTPException(503,"Storage unavailable")
     try: data=backend(account,row["object_key"],"GET")
