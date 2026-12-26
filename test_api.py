@@ -9,7 +9,8 @@ class APITest(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory()
         self.store={}
-        self.old=(service.DEV,service.ACCOUNTS,service.CFG)
+        self.old=(service.DEV,service.ACCOUNTS,service.CFG,service.API_ACCESS_KEY)
+        service.API_ACCESS_KEY='A'*1024
         service.DEV={"auth":str(Path(self.temp.name)/"auth.db"),"skills":str(Path(self.temp.name)/"skills.db")}
         service.ACCOUNTS=[Account("RAILWAY",0,"s3","https://example.test","skills","fake","fake","auto","",1000000)]
         service.CFG={}
@@ -23,10 +24,10 @@ class APITest(unittest.TestCase):
             if method=="PUT": self.store[key]=data
             else: return self.store[key]
         self.patch=patch.object(service,"backend",side_effect=fake); self.patch.start()
-        self.client=TestClient(service.app)
+        self.client=TestClient(service.app,headers={'X-SuperAgent-API-Key':'A'*1024})
     def tearDown(self):
         self.patch.stop(); service.app.dependency_overrides.clear()
-        service.DEV,service.ACCOUNTS,service.CFG=self.old
+        service.DEV,service.ACCOUNTS,service.CFG,service.API_ACCESS_KEY=self.old
         self.temp.cleanup()
     def upload(self):
         r=self.client.post("/v1/skills?name=test",content=archive(),headers={"Content-Type":"application/zip"})
@@ -78,6 +79,13 @@ class APITest(unittest.TestCase):
     def test_invalid_archive(self):
         r=self.client.post("/v1/skills?name=test",content=archive("../SKILL.md"),headers={"Content-Type":"application/zip"})
         self.assertEqual(r.status_code,400); self.assertEqual(self.store,{})
+    def test_application_key(self):
+        client=TestClient(service.app)
+        self.assertEqual(client.get('/v1/connect').status_code,401)
+        self.assertEqual(client.get('/v1/connect',headers={'X-SuperAgent-API-Key':'B'*1024}).status_code,401)
+        self.assertEqual(self.client.get('/v1/connect').json(),{'connected':True,'user_auth_required':True})
+        service.API_ACCESS_KEY=''
+        self.assertEqual(self.client.get('/v1/connect').status_code,503)
     def test_fail_closed_auth(self):
         service.app.dependency_overrides.clear()
         self.assertEqual(self.client.get("/v1/skills").status_code,503)

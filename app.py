@@ -1,6 +1,7 @@
 import os, uuid, contextlib, sqlite3, logging, hashlib, asyncio, time
 from fastapi import FastAPI, Request, Header, HTTPException, Depends
-from fastapi.responses import Response
+from fastapi.responses import Response, JSONResponse
+import hmac
 from config_store import load_config, accounts, plan_limits, validate_zip, select_storage, MAX_ZIP
 app=FastAPI(title="SuperAgent Skills API",version="0.2.0")
 log=logging.getLogger(__name__)
@@ -8,6 +9,24 @@ CFG=load_config()
 ACCOUNTS=accounts(CFG)
 PLANS=plan_limits(CFG)
 SIA_READY={}
+API_ACCESS_KEY=os.getenv('SKILLS_API_KEY','')
+
+def valid_api_key(key):
+    return len(key)==1024 and all(33<=ord(c)<=126 for c in key)
+
+@app.middleware('http')
+async def require_application_key(request: Request, call_next):
+    if request.url.path.startswith('/v1/'):
+        if not valid_api_key(API_ACCESS_KEY):
+            return JSONResponse({'detail':'Application access is not configured'}, status_code=503)
+        supplied=request.headers.get('x-superagent-api-key','')
+        if not valid_api_key(supplied) or not hmac.compare_digest(supplied,API_ACCESS_KEY):
+            return JSONResponse({'detail':'Application access denied'}, status_code=401)
+    return await call_next(request)
+
+@app.get('/v1/connect')
+def connect_application():
+    return {'connected':True,'user_auth_required':True}
 DB={"auth":os.getenv("AUTH_DATABASE_URL",""),"skills":os.getenv("SKILLS_DATABASE_URL","")}
 DEV={"auth":os.getenv("SKILLS_DEV_AUTH_SQLITE",""),"skills":os.getenv("SKILLS_DEV_CATALOG_SQLITE","")}
 
