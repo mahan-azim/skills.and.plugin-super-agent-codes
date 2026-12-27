@@ -1,5 +1,5 @@
 """Single verified Google administrator and delegated, revocable review MCP."""
-import hashlib, hmac, io, json, os, re, secrets, time, uuid, zipfile
+import hashlib, hmac, io, json, os, re, secrets, string, time, uuid, zipfile
 from fastapi import Header, HTTPException, Depends
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
@@ -36,8 +36,9 @@ def install_moderation(app,service):
         expected=configured_email()
         key=request.headers.get("authorization","")
         if key.startswith("Bearer sao_"): return actor_from_access(service,key[7:],expected)
-        if not re.fullmatch(r"Bearer sam_[A-Za-z0-9_-]{43}",key): raise HTTPException(401,"Administrator review key required")
-        digest=hashlib.sha256(key[7:].encode()).hexdigest()
+        if not re.fullmatch(r"Bearer sam_(?:[A-Za-z0-9_-]{43}|[A-Za-z0-9._~+/-]{86})",key): raise HTTPException(401,"Administrator review key required")
+        material=key[7:].encode("ascii")
+        digest=(hashlib.sha512(material) if len(material)==90 else hashlib.sha256(material)).hexdigest()
         with service.tx("auth") as sql:
             row=sql("SELECT actor_subject,verified_email,key_digest FROM admin_reviewer_key WHERE slot=1").fetchone()
         if not row or not hmac.compare_digest(row["key_digest"],digest) or not hmac.compare_digest(row["verified_email"],expected):
@@ -49,7 +50,9 @@ def install_moderation(app,service):
         with service.tx("auth",lock=True) as sql:
             if sql("SELECT slot FROM admin_reviewer_key WHERE slot=1").fetchone() and not rotate:
                 raise HTTPException(409,"Rotate explicitly")
-            key="sam_"+secrets.token_urlsafe(32);digest=hashlib.sha256(key.encode()).hexdigest()
+            alphabet=string.ascii_letters+string.digits+"-._~+/"
+            key="sam_"+"".join(secrets.choice(alphabet) for _ in range(86))
+            digest=hashlib.sha512(key.encode("ascii")).hexdigest()
             sql("INSERT INTO admin_reviewer_key(slot,actor_subject,verified_email,key_digest) VALUES (1,?,?,?) ON CONFLICT(slot) DO UPDATE SET actor_subject=?,verified_email=?,key_digest=?",(actor["subject"],actor["email"],digest,actor["subject"],actor["email"],digest))
         return JSONResponse({"review_key":key},headers={"Cache-Control":"no-store","Pragma":"no-cache"})
     @app.delete("/v1/admin/mcp-key")

@@ -22,6 +22,12 @@ class ModerationTests(APITest):
             self.assertEqual(self.client.post("/v1/skills/"+sid+"/visibility?public=true&confirm=true").status_code,404)
             response=self.client.post("/v1/admin/mcp-key?confirm=true")
             self.assertEqual(response.status_code,200)
-            self.assertTrue(response.json()["review_key"].startswith("sam_"))
+            key=response.json()["review_key"]
+            self.assertRegex(key,r"^sam_[A-Za-z0-9._~+/-]{86}$")
+            import hashlib
+            with service.tx("auth") as sql:
+                self.assertEqual(sql("SELECT key_digest FROM admin_reviewer_key WHERE slot=1").fetchone()["key_digest"],hashlib.sha512(key.encode()).hexdigest())
+            headers={"Authorization":"Bearer "+key,"Accept":"application/json, text/event-stream"}
+            self.assertEqual(self.client.post("/mcp/admin",headers=headers,json={"jsonrpc":"2.0","id":1,"method":"tools/list"}).status_code,200)
             self.assertEqual(self.client.post("/v1/admin/mcp-key?confirm=true").status_code,409)
             self.assertEqual(self.client.delete("/v1/admin/mcp-key?confirm=true").status_code,200)
