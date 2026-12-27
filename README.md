@@ -28,3 +28,16 @@ The account private storage node is a separate destination, ACCOUNT_VOLUME, on h
 
 ### Moderation
 One verified Google administrator is allowed by SKILLS-AND-PLUGINS-ADMIN-EMAIL (use SKILLS_ADMIN_EMAIL if Railway rejects hyphens; conflicting values fail closed). New publication requests for Skills and Plugins enter a pending state. Existing unreviewed public listings become pending once, without deleting content. Approval/rejection/blocking requires the exact reviewed version and SHA256, a reason, and explicit confirmation. Block revokes cloud access and installs but does not erase existing offline copies. The separate /mcp/admin Review MCP uses a single revocable admin-only key issued via verified Google. Tools preview only submitted content as untrusted text, never execute it, or fetch remote plugin servers. Rotate/revoke the review key separately from the user's normal API key.
+
+### ChatGPT admin MCP OAuth
+Issuer: https://superagent-skills-api.up.railway.app
+Protected resource: https://superagent-skills-api.up.railway.app/mcp/admin
+OAuth client ID: superagent-admin-chatgpt (public client; token endpoint auth none, S256 PKCE required).
+Redirect URI: https://chatgpt.com/connector_platform_oauth_redirect
+Scope: review:manage
+Authorization URL: /oauth/authorize
+Token URL: /oauth/token
+Revocation URL: /oauth/revoke
+Authorization server discovery: /.well-known/oauth-authorization-server
+Protected resource discovery: /.well-known/oauth-protected-resource/mcp/admin
+Uses existing account site Google sign-in with explicit allow or deny, the single configured administrator email, short-lived one-use authorization codes, hashed access and rotated refresh tokens, exact resource/redirect validation and revocation. No OpenID Connect ID token, registration endpoint or client secret is needed for this preconfigured OAuth public client. The private legacy admin Review key is separate.

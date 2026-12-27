@@ -11,6 +11,7 @@ import re
 from fastapi import Request, HTTPException
 from fastapi.responses import JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
+from admin_oauth import METADATA,SCOPE
 
 MAX_BODY=64*1024
 MAX_REPLY=256*1024
@@ -111,7 +112,7 @@ def install_admin_mcp(app,auth,list_review,inspect_review,decide_review):
             if actor is None: raise HTTPException(401,"Unauthorized")
         except HTTPException as e:
             status=e.status_code if e.status_code in (401,403,429,503) else 401
-            return JSONResponse({"detail":"Administrative access required"},status_code=status,headers={**headers(),**({"WWW-Authenticate":"Bearer"} if status==401 else {})})
+            return JSONResponse({"detail":"Administrative access required"},status_code=status,headers={**headers(),**({"WWW-Authenticate":f'Bearer resource_metadata="{METADATA}", scope="{SCOPE}"'} if status==401 else {})})
         except Exception:
             return JSONResponse({"detail":"Administrative access unavailable"},status_code=503,headers=headers())
         if request.method!="POST": return Response(status_code=405,headers={**headers(),"Allow":"POST"})
@@ -137,7 +138,7 @@ def install_admin_mcp(app,auth,list_review,inspect_review,decide_review):
             asked=params.get("protocolVersion")
             return rpc(id,{"protocolVersion":asked if asked in VERSIONS else VERSIONS[0],"capabilities":{"tools":{"listChanged":False}},"serverInfo":{"name":"superagent-admin-review","version":"1.0.0"}})
         if method=="ping": return rpc(id,{})
-        if method=="tools/list": return rpc(id,{"tools":TOOLS})
+        if method=="tools/list": return rpc(id,{"tools":[dict(t,securitySchemes=[{"type":"oauth2","scopes":[SCOPE]}]) for t in TOOLS]})
         if method=="tools/call":
             try: return rpc(id,await call_tool(actor,params,list_review,inspect_review,decide_review))
             except HTTPException as e: return rpc(id,tool_error(e.status_code))

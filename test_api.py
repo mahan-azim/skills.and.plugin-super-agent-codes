@@ -84,7 +84,7 @@ class APITest(unittest.TestCase):
         self.assertEqual(self.client.get("/v1/skills/"+sid+"/download").status_code,404)
     def test_two_databases(self):
         with contextlib.closing(sqlite3.connect(service.DEV["auth"])) as c:
-            self.assertEqual(set(c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()),{("users",),("user_profiles",),("user_api_keys",),("admin_reviewer_key",)})
+            self.assertEqual(set(c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()),{("users",),("user_profiles",),("user_api_keys",),("admin_reviewer_key",),("admin_oauth_requests",),("admin_oauth_codes",),("admin_oauth_access",),("admin_oauth_refresh",)})
         with contextlib.closing(sqlite3.connect(service.DEV["skills"])) as c:
             self.assertNotIn(("users",),c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall())
     def test_invalid_archive(self):

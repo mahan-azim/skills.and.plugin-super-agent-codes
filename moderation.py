@@ -4,6 +4,7 @@ from fastapi import Header, HTTPException, Depends
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from admin_mcp import install_admin_mcp
+from admin_oauth import install_oauth,actor_from_access
 
 def plugin_status(value): return {-1:"blocked",0:"private",1:"public",2:"pending"}.get(value,"blocked")
 def moderation_schema(sql,kind):
@@ -34,6 +35,7 @@ def install_moderation(app,service):
     def mcp_auth(request):
         expected=configured_email()
         key=request.headers.get("authorization","")
+        if key.startswith("Bearer sao_"): return actor_from_access(service,key[7:],expected)
         if not re.fullmatch(r"Bearer sam_[A-Za-z0-9_-]{43}",key): raise HTTPException(401,"Administrator review key required")
         digest=hashlib.sha256(key[7:].encode()).hexdigest()
         with service.tx("auth") as sql:
@@ -134,4 +136,5 @@ def install_moderation(app,service):
         return decide_review(actor,kind,submission_id,body.decision,body.expected_version,body.expected_hash,body.reason)
     @app.get("/v1/admin/status")
     def status(actor=Depends(admin)): return {"admin":True}
+    install_oauth(app,service,admin,configured_email)
     install_admin_mcp(app,mcp_auth,list_review,inspect_review,decide_review)

@@ -67,6 +67,7 @@ def init():
         sql("""CREATE TABLE IF NOT EXISTS user_profiles (user_id TEXT PRIMARY KEY REFERENCES users(id), username TEXT NOT NULL UNIQUE)""")
         sql("""CREATE TABLE IF NOT EXISTS user_api_keys (user_id TEXT PRIMARY KEY REFERENCES users(id), key_digest TEXT NOT NULL UNIQUE)""")
         sql("""CREATE TABLE IF NOT EXISTS admin_reviewer_key (slot INTEGER PRIMARY KEY, actor_subject TEXT NOT NULL, verified_email TEXT NOT NULL, key_digest TEXT NOT NULL)""")
+        oauth_schema(sql)
     with tx() as sql:
         sql("""CREATE TABLE IF NOT EXISTS skills (id TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL, visibility TEXT NOT NULL DEFAULT 'private')""")
         sql("""CREATE TABLE IF NOT EXISTS objects (sha256 TEXT PRIMARY KEY, provider TEXT NOT NULL, object_key TEXT NOT NULL UNIQUE, size_bytes BIGINT NOT NULL, state TEXT NOT NULL)""")
@@ -321,6 +322,7 @@ def probe_private_node(account):
     # Re-read it after restart; never overwrite existing data.
     key="skills/"+str(uuid.uuid5(uuid.NAMESPACE_URL,"superagent-storage-probe:"+account.provider))+".zip"
     data=sia_probe_payload()
+    stage="get";status=None
     try:
         import requests
         with requests.Session() as session:
@@ -330,14 +332,18 @@ def probe_private_node(account):
             with session.get(url,headers=headers,timeout=(3,5),allow_redirects=False,stream=True) as resp:
                 status=resp.status_code
             if status==404:
+                stage="health"
                 if not storage_write_ready(account,len(data)): raise RuntimeError("Node not ready")
+                stage="put"
                 with session.put(url,headers=headers,data=data,timeout=(3,5),allow_redirects=False) as resp:
-                    if resp.status_code not in (200,201,204): raise RuntimeError("Probe write denied")
+                    status=resp.status_code
+                    if status not in (200,201,204): raise RuntimeError("Probe write denied")
             elif status!=200: raise RuntimeError("Probe read denied")
+        stage="reread"
         result=backend(account,key,"GET")
         if result!=data: raise RuntimeError("Probe integrity failed")
         log.warning("PRIVATE_VOLUME_PROBE_OK %s",account.provider)
-    except Exception: log.warning("PRIVATE_VOLUME_PROBE_NOT_READY %s",account.provider)
+    except Exception as exc: log.warning("PRIVATE_VOLUME_PROBE_NOT_READY %s stage=%s status=%s error_class=%s",account.provider,stage,status,type(exc).__name__)
 
 
 def storage_write_ready(account,size):
@@ -649,4 +655,5 @@ def scoped_uninstall_skill(skill_id:str,uid=Depends(scoped_user)):
 # Attach moderation endpoints only after all application functions exist.
 import sys as _sys
 from moderation import install_moderation, moderation_schema, plugin_status
+from admin_oauth import oauth_schema
 install_moderation(app,_sys.modules[__name__])
