@@ -1,6 +1,6 @@
 """Narrow OAuth 2.1 authorization-code + PKCE adapter for the existing verified Google admin."""
 import base64, hashlib, hmac, os, re, secrets, time
-from urllib.parse import parse_qs, urlencode
+from urllib.parse import parse_qs, urlencode, unquote_plus
 from fastapi import Request, HTTPException, Header
 from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
@@ -17,6 +17,36 @@ PKCE=re.compile(r"[A-Za-z0-9_-]{43}\Z")
 VERIFIER=re.compile(r"[A-Za-z0-9._~-]{43,128}\Z")
 
 def oauth_enabled(): return os.getenv('ADMIN_OAUTH_ENABLED','').lower()=='true'
+
+# Configuring a separate digest switches this registered client to confidential Basic auth.
+# An invalid nonempty digest must never silently downgrade to a public client.
+CLIENT_SECRET_VARIABLE="ADMIN_OAUTH_CLIENT_SECRET_SHA512"
+
+def client_secret_digest(): return os.getenv(CLIENT_SECRET_VARIABLE, "").strip()
+
+def client_auth_methods(): return ["client_secret_basic"] if client_secret_digest() else ["none"]
+
+def authenticate_client(request,data):
+    stored=client_secret_digest()
+    auth=request.headers.getlist("authorization")
+    if not stored:
+        return not auth and "client_secret" not in data and data.get("client_id")==CLIENT
+    if not re.fullmatch(r"[0-9a-fA-F]{128}",stored) or len(auth)!=1 or "client_secret" in data or data.get("client_id",CLIENT)!=CLIENT:
+        return False
+    try:
+        scheme,encoded=auth[0].split(" ",1)
+        if scheme.lower()!="basic" or len(encoded)>2048: return False
+        username,secret=base64.b64decode(encoded,validate=True).decode("ascii").split(":",1)
+        if unquote_plus(username)!=CLIENT: return False
+        # RFC 6749 encodes form components before Basic; tolerate a raw ASCII
+        # secret too, without accepting any value that does not match the digest.
+        values={secret,unquote_plus(secret)}
+        return any(len(v)==512 and all(33<=ord(c)<=126 for c in v) and hmac.compare_digest(hashlib.sha512(v.encode("ascii")).hexdigest(),stored.lower()) for v in values)
+    except (ValueError,UnicodeError): return False
+
+def invalid_client():
+    headers={**HEADERS,"WWW-Authenticate":'Basic realm="superagent-admin"'} if client_secret_digest() else HEADERS
+    return JSONResponse({"error":"invalid_client"},status_code=401,headers=headers)
 
 def digest(value): return hashlib.sha256(value.encode("ascii")).hexdigest()
 def opaque(prefix): return prefix+secrets.token_urlsafe(32)
@@ -61,7 +91,7 @@ def install_oauth(app,service,admin,configured_email):
         return {"resource":RESOURCE,"authorization_servers":[ISSUER],"scopes_supported":[SCOPE],"bearer_methods_supported":["header"]}
     @app.get("/.well-known/oauth-authorization-server")
     def authorization_metadata():
-        return {"issuer":ISSUER,"authorization_endpoint":ISSUER+"/oauth/authorize","token_endpoint":ISSUER+"/oauth/token","revocation_endpoint":ISSUER+"/oauth/revoke","authorization_response_iss_parameter_supported":True,"response_types_supported":["code"],"response_modes_supported":["query"],"grant_types_supported":["authorization_code","refresh_token"],"code_challenge_methods_supported":["S256"],"token_endpoint_auth_methods_supported":["none"],"revocation_endpoint_auth_methods_supported":["none"],"scopes_supported":[SCOPE]}
+        return {"issuer":ISSUER,"authorization_endpoint":ISSUER+"/oauth/authorize","token_endpoint":ISSUER+"/oauth/token","revocation_endpoint":ISSUER+"/oauth/revoke","authorization_response_iss_parameter_supported":True,"response_types_supported":["code"],"response_modes_supported":["query"],"grant_types_supported":["authorization_code","refresh_token"],"code_challenge_methods_supported":["S256"],"token_endpoint_auth_methods_supported":client_auth_methods(),"revocation_endpoint_auth_methods_supported":client_auth_methods(),"scopes_supported":[SCOPE]}
     @app.get("/oauth/authorize")
     def authorize(request:Request):
         q=request.query_params
@@ -112,7 +142,7 @@ def install_oauth(app,service,admin,configured_email):
         if not oauth_enabled(): return respond_error("temporarily_unavailable",503)
         try: data=await read_form(request)
         except Exception: return respond_error("invalid_request")
-        if request.headers.get("authorization") or data.get("client_id")!=CLIENT or "client_secret" in data: return respond_error("invalid_client",401)
+        if not authenticate_client(request,data): return invalid_client()
         if data.get("resource",RESOURCE)!=RESOURCE or data.get("scope",SCOPE)!=SCOPE: return respond_error("invalid_target")
         try: expected=configured_email()
         except HTTPException: return respond_error("temporarily_unavailable",503)
@@ -147,7 +177,7 @@ def install_oauth(app,service,admin,configured_email):
     async def revoke(request:Request):
         try: data=await read_form(request)
         except Exception: return respond_error("invalid_request")
-        if request.headers.get("authorization") or data.get("client_id")!=CLIENT: return respond_error("invalid_client",401)
+        if not authenticate_client(request,data): return invalid_client()
         value=data.get("token","")
         if re.fullmatch(r"sa[or]_[A-Za-z0-9_-]{43}",value):
             table="admin_oauth_access" if value.startswith("sao_") else "admin_oauth_refresh"
