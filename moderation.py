@@ -17,7 +17,7 @@ def moderation_schema(sql,kind):
         sql("INSERT INTO moderation_schema_version(id) VALUES (1) ON CONFLICT(id) DO NOTHING")
 
 def configured_email():
-    keys=("SKILLS-AND-PLUGINS-ADMIN-EMAIL","skills-and-plugins-admin-email","SKILLS.AND.PLUGINS_ADMIN_EMAIL","SKILLS_ADMIN_EMAIL")
+    keys=("SKILLS.AND.PLUGINS-ADMIN-EMAIL","skills.and.plugins-admin-email","SKILLS-AND-PLUGINS-ADMIN-EMAIL","skills-and-plugins-admin-email","SKILLS.AND.PLUGINS_ADMIN_EMAIL","SKILLS_ADMIN_EMAIL")
     values={os.getenv(key,"").strip().casefold() for key in keys if os.getenv(key,"").strip()}
     if len(values)!=1: raise HTTPException(503,"Exactly one administrator email must be configured")
     value=next(iter(values))
