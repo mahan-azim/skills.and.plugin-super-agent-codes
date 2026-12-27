@@ -1,4 +1,4 @@
-import unittest,tempfile,sqlite3,contextlib
+import unittest,tempfile,sqlite3,contextlib,os
 from pathlib import Path
 from unittest.mock import patch
 from fastapi.testclient import TestClient
@@ -33,6 +33,13 @@ class APITest(unittest.TestCase):
     def upload(self):
         r=self.client.post("/v1/skills?name=test",content=archive(),headers={"Content-Type":"application/zip"})
         self.assertEqual(r.status_code,200); return r.json()["id"]
+    def approve(self,sid):
+        with patch.dict(os.environ,{"SKILLS-AND-PLUGINS-ADMIN-EMAIL":"admin@example.com"}),patch.object(service,"google_identity",return_value={"sub":"verified-admin","email":"admin@example.com","email_verified":True}):
+            queue=self.client.get("/v1/admin/queue?kind=skill").json()["submissions"]
+            item=next(x for x in queue if x["id"]==sid)
+            response=self.client.post("/v1/admin/decision/skill/"+sid,json={"decision":"approve","expected_version":str(item["version"]),"expected_hash":item["sha256"],"reason":"Synthetic approval","confirm":True})
+            self.assertEqual(response.status_code,200,response.text)
+
     def test_owner_privacy_publish_integrity(self):
         sid=self.upload()
         self.assertEqual(self.client.get("/v1/skills?tab=my-private").json()[0]["id"],sid)
@@ -43,12 +50,15 @@ class APITest(unittest.TestCase):
         self.assertEqual(self.client.post("/v1/skills/"+sid+"/visibility?public=true").status_code,400)
         self.assertEqual(self.client.post("/v1/skills/"+sid+"/visibility?public=true&confirm=true").status_code,200)
         self.actor="B"
+        self.assertEqual(self.client.get("/v1/skills/"+sid+"/download").status_code,404)
+        self.approve(sid)
         self.assertEqual(self.client.get("/v1/skills/"+sid+"/download").content,archive())
         self.store[next(iter(self.store))]=b"bad"
         self.assertEqual(self.client.get("/v1/skills/"+sid+"/download").status_code,502)
     def test_thirty_installations_one_object(self):
         sid=self.upload()
         self.client.post("/v1/skills/"+sid+"/visibility?public=true&confirm=true")
+        self.approve(sid)
         for i in range(30):
             self.actor=f"U{i}"
             self.assertEqual(self.client.put("/v1/skills/"+sid+"/installation").status_code,200)
@@ -74,7 +84,7 @@ class APITest(unittest.TestCase):
         self.assertEqual(self.client.get("/v1/skills/"+sid+"/download").status_code,404)
     def test_two_databases(self):
         with contextlib.closing(sqlite3.connect(service.DEV["auth"])) as c:
-            self.assertEqual(set(c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()),{("users",),("user_profiles",),("user_api_keys",)})
+            self.assertEqual(set(c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()),{("users",),("user_profiles",),("user_api_keys",),("admin_reviewer_key",)})
         with contextlib.closing(sqlite3.connect(service.DEV["skills"])) as c:
             self.assertNotIn(("users",),c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall())
     def test_invalid_archive(self):

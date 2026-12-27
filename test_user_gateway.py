@@ -45,6 +45,10 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(self.client.post("/v1/plugins/"+pid+"/visibility?public=true&confirm=true").status_code,404)
         self.actor="A";self.assertEqual(self.client.post("/v1/plugins/"+pid+"/visibility?public=true").status_code,400)
         self.assertEqual(self.client.post("/v1/plugins/"+pid+"/visibility?public=true&confirm=true").status_code,200)
+        import os
+        with patch.dict(os.environ,{"SKILLS-AND-PLUGINS-ADMIN-EMAIL":"admin@example.com"}),patch.object(service,"google_identity",return_value={"sub":"verified-admin","email":"admin@example.com","email_verified":True}):
+            item=self.client.get("/v1/admin/queue?kind=plugin").json()["submissions"][0]
+            self.assertEqual(self.client.post("/v1/admin/decision/plugin/"+pid,json={"decision":"approve","expected_version":str(item["version"]),"expected_hash":item["sha256"],"reason":"Synthetic approval","confirm":True}).status_code,200)
         self.actor="B";self.assertEqual(self.client.put("/v1/plugins/"+pid+"/installation").status_code,400)
         self.assertFalse(self.client.put("/v1/plugins/"+pid+"/installation?confirm=true").json()["execution_authorized"])
         for bad in ["https://example.org/mcp?token=secret","http://example.org","https://127.0.0.1/mcp","https://user:pass@example.org/mcp"]:

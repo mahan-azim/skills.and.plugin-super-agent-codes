@@ -66,11 +66,13 @@ def init():
         sql("""CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, google_subject TEXT NOT NULL UNIQUE, plan TEXT NOT NULL DEFAULT 'free')""")
         sql("""CREATE TABLE IF NOT EXISTS user_profiles (user_id TEXT PRIMARY KEY REFERENCES users(id), username TEXT NOT NULL UNIQUE)""")
         sql("""CREATE TABLE IF NOT EXISTS user_api_keys (user_id TEXT PRIMARY KEY REFERENCES users(id), key_digest TEXT NOT NULL UNIQUE)""")
+        sql("""CREATE TABLE IF NOT EXISTS admin_reviewer_key (slot INTEGER PRIMARY KEY, actor_subject TEXT NOT NULL, verified_email TEXT NOT NULL, key_digest TEXT NOT NULL)""")
     with tx() as sql:
         sql("""CREATE TABLE IF NOT EXISTS skills (id TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL, visibility TEXT NOT NULL DEFAULT 'private')""")
         sql("""CREATE TABLE IF NOT EXISTS objects (sha256 TEXT PRIMARY KEY, provider TEXT NOT NULL, object_key TEXT NOT NULL UNIQUE, size_bytes BIGINT NOT NULL, state TEXT NOT NULL)""")
         sql("""CREATE TABLE IF NOT EXISTS versions (id TEXT PRIMARY KEY, skill_id TEXT NOT NULL REFERENCES skills(id), version INTEGER NOT NULL, sha256 TEXT NOT NULL REFERENCES objects(sha256), UNIQUE(skill_id,version))""")
         sql("""CREATE TABLE IF NOT EXISTS skill_access (skill_id TEXT NOT NULL REFERENCES skills(id), user_id TEXT NOT NULL, installed INTEGER NOT NULL DEFAULT 0, granted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(skill_id,user_id))""")
+        moderation_schema(sql,"skill")
         sql("CREATE INDEX IF NOT EXISTS skill_access_user_idx ON skill_access(user_id)")
         sql("CREATE INDEX IF NOT EXISTS versions_hash_idx ON versions(sha256)")
 
@@ -94,6 +96,9 @@ def init():
         if account.kind=="s3": STORAGE_CHECKED_AT[account.id]=time.monotonic()
     if all(os.getenv(k) for k in ("ASSETS_GITHUB_APP_ID","ASSETS_GITHUB_INSTALLATION_ID","ASSETS_GITHUB_PRIVATE_KEY","ASSETS_GITHUB_REPO")):
         threading.Thread(target=lambda:log.warning("CONNECTOR_ASSETS_READER_READY" if check_reader() else "CONNECTOR_ASSETS_READER_NOT_READY"),daemon=True).start()
+    for account in ACCOUNTS:
+        if account.provider in ("UPLOAD_VOLUME","ACCOUNT_VOLUME"):
+            threading.Thread(target=probe_private_node,args=(account,),daemon=True).start()
     if os.getenv("SKILLS_SIA_PROBE", "").lower()=="true":
         for account in ACCOUNTS:
             if account.provider=="SIA" and account.index==0 and SIA_READY.get(account.id):
@@ -106,6 +111,7 @@ def init_plugins():
         sql("""CREATE TABLE IF NOT EXISTS plugin_installations (plugin_id TEXT NOT NULL REFERENCES plugin_catalog(id), user_id TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(plugin_id,user_id))""")
         sql("CREATE INDEX IF NOT EXISTS plugin_installations_user_idx ON plugin_installations(user_id)")
         sql("""CREATE TABLE IF NOT EXISTS plugin_publication (plugin_id TEXT PRIMARY KEY REFERENCES plugin_catalog(id), published INTEGER NOT NULL DEFAULT 0)""")
+        moderation_schema(sql,"plugin")
         sql("""CREATE TABLE IF NOT EXISTS plugin_logos (plugin_id TEXT PRIMARY KEY REFERENCES plugin_catalog(id), mime_type TEXT NOT NULL CHECK(mime_type IN ('image/png','image/webp')), provider TEXT NOT NULL, object_key TEXT NOT NULL UNIQUE, sha256 TEXT NOT NULL, size_bytes BIGINT NOT NULL CHECK(size_bytes BETWEEN 1 AND 262144))""")
     log.warning("PLUGIN_CATALOG_READY")
 
@@ -171,7 +177,7 @@ def ensure_sia_bucket(account, attempts=8):
     log.warning("SIA_BUCKET_NOT_READY")
     return False
 
-def user(authorization: str=Header(default="")):
+def google_identity(authorization):
     client=CFG.get("GOOGLE_CLIENT_ID")
     if not client: raise HTTPException(503,"Google sign-in is not configured")
     if not authorization.startswith("Bearer "): raise HTTPException(401,"Sign in required")
@@ -180,8 +186,12 @@ def user(authorization: str=Header(default="")):
         from google.auth.transport import requests
         ident=id_token.verify_oauth2_token(authorization[7:],requests.Request(),client)
         if ident.get("email_verified") is not True or not ident.get("sub"): raise ValueError()
-        subject=ident["sub"]
+        return ident
     except Exception: raise HTTPException(401,"Invalid Google login")
+
+
+def user(authorization: str=Header(default="")):
+    subject=google_identity(authorization)["sub"]
     with tx("auth",lock=True) as sql:
         sql("INSERT INTO users (id,google_subject) VALUES (?,?) ON CONFLICT(google_subject) DO NOTHING",(str(uuid.uuid4()),subject))
         return sql("SELECT id FROM users WHERE google_subject=?",(subject,)).fetchone()["id"]
@@ -194,14 +204,15 @@ def get_plan(uid):
 
 def can_access(sql,skill_id,uid):
     row=sql("SELECT owner,visibility FROM skills WHERE id=?",(skill_id,)).fetchone()
-    if not row: return False
+    if not row or row["visibility"]=="blocked": return False
     if row["owner"]==uid or row["visibility"]=="public": return True
+    if row["visibility"]=="pending": return False
     grant=sql("SELECT granted FROM skill_access WHERE skill_id=? AND user_id=?",(skill_id,uid)).fetchone()
     return bool(grant and grant["granted"])
 
 def guard_owner(sql,skill_id,uid):
-    row=sql("SELECT owner FROM skills WHERE id=?",(skill_id,)).fetchone()
-    if not row or row["owner"]!=uid: raise HTTPException(404,"Skill not found")
+    row=sql("SELECT owner,visibility FROM skills WHERE id=?",(skill_id,)).fetchone()
+    if not row or row["owner"]!=uid or row["visibility"]=="blocked": raise HTTPException(404,"Skill not found")
 
 def backend(account,key,method,data=None):
     if account.kind=="volume":
@@ -280,8 +291,8 @@ def plans(uid=Depends(user)):
 @app.get("/v1/skills")
 def list_skills(tab:str="public",uid=Depends(user)):
     filters={"public":("s.visibility='public'",()),"my-public":("s.owner=? AND s.visibility='public'",(uid,)),
-             "my-private":("s.owner=? AND s.visibility='private'",(uid,)),
-             "installed":("EXISTS (SELECT 1 FROM skill_access a WHERE a.skill_id=s.id AND a.user_id=? AND a.installed=1) AND (s.owner=? OR s.visibility='public' OR EXISTS (SELECT 1 FROM skill_access g WHERE g.skill_id=s.id AND g.user_id=? AND g.granted=1))",(uid,uid,uid))}
+             "my-private":("s.owner=? AND s.visibility IN ('private','pending')",(uid,)),
+             "installed":("EXISTS (SELECT 1 FROM skill_access a WHERE a.skill_id=s.id AND a.user_id=? AND a.installed=1) AND s.visibility<>'blocked' AND (s.owner=? OR s.visibility='public' OR (s.visibility='private' AND EXISTS (SELECT 1 FROM skill_access g WHERE g.skill_id=s.id AND g.user_id=? AND g.granted=1)))",(uid,uid,uid))}
     if tab not in filters: raise HTTPException(400,"Unknown tab")
     where,args=filters[tab]
     with tx() as sql:
@@ -304,6 +315,30 @@ async def upload(request:Request,name:str,skill_id:str|None=None,uid=Depends(use
     try: digest=await asyncio.to_thread(validate_zip,data)
     except ValueError as err: raise HTTPException(400,str(err))
     return await asyncio.to_thread(store_version,uid,name,data,digest,skill_id)
+
+def probe_private_node(account):
+    # A deterministic inert ZIP, bounded and never included in the public catalog.
+    # Re-read it after restart; never overwrite existing data.
+    key="skills/"+str(uuid.uuid5(uuid.NAMESPACE_URL,"superagent-storage-probe:"+account.provider))+".zip"
+    data=sia_probe_payload()
+    try:
+        import requests
+        with requests.Session() as session:
+            session.trust_env=False
+            headers={"Authorization":"Bearer "+account.node_token}
+            url=account.endpoint+"/objects/"+key
+            with session.get(url,headers=headers,timeout=(3,5),allow_redirects=False,stream=True) as resp:
+                status=resp.status_code
+            if status==404:
+                if not storage_write_ready(account,len(data)): raise RuntimeError("Node not ready")
+                with session.put(url,headers=headers,data=data,timeout=(3,5),allow_redirects=False) as resp:
+                    if resp.status_code not in (200,201,204): raise RuntimeError("Probe write denied")
+            elif status!=200: raise RuntimeError("Probe read denied")
+        result=backend(account,key,"GET")
+        if result!=data: raise RuntimeError("Probe integrity failed")
+        log.warning("PRIVATE_VOLUME_PROBE_OK %s",account.provider)
+    except Exception: log.warning("PRIVATE_VOLUME_PROBE_NOT_READY %s",account.provider)
+
 
 def storage_write_ready(account,size):
     now=time.monotonic()
@@ -379,7 +414,7 @@ def visibility(skill_id:str,public:bool=False,confirm:bool=False,uid=Depends(use
         guard_owner(sql,skill_id,uid)
         if public and sql("SELECT COUNT(*) AS n FROM versions v JOIN objects o ON o.sha256=v.sha256 WHERE v.skill_id=? AND o.state <> 'ready'",(skill_id,)).fetchone()["n"]:
             raise HTTPException(409,"Pending upload must be resolved first")
-        value="public" if public else "private"
+        value="pending" if public else "private"
         sql("UPDATE skills SET visibility=? WHERE id=?",(value,skill_id))
     return {"visibility":value}
 
@@ -533,8 +568,10 @@ def validate_plugin(body):
 def register_plugin(body,uid):
     name,kind,endpoint,version=validate_plugin(body)
     with tx("plugins",lock=True) as sql:
-        row=sql("SELECT id FROM plugin_catalog WHERE owner_id=? AND name=? AND connection_type=? AND public_endpoint=? AND version=?",(uid,name,kind,endpoint,version)).fetchone()
-        if row: return {"id":row["id"],"visibility":"private","created":False}
+        row=sql("SELECT p.id,COALESCE(v.published,0) AS published FROM plugin_catalog p LEFT JOIN plugin_publication v ON v.plugin_id=p.id WHERE p.owner_id=? AND p.name=? AND p.connection_type=? AND p.public_endpoint=? AND p.version=?",(uid,name,kind,endpoint,version)).fetchone()
+        if row:
+            if row["published"]<0: raise HTTPException(403,"Plugin blocked")
+            return {"id":row["id"],"visibility":plugin_status(row["published"]),"created":False}
         if sql("SELECT COUNT(*) AS n FROM plugin_catalog WHERE owner_id=?",(uid,)).fetchone()["n"]>=100: raise HTTPException(413,"Plugin limit reached")
         pid=str(uuid.uuid4())
         sql("INSERT INTO plugin_catalog(id,owner_id,name,connection_type,public_endpoint,version) VALUES (?,?,?,?,?,?)",(pid,uid,name,kind,endpoint,version))
@@ -542,7 +579,7 @@ def register_plugin(body,uid):
 
 
 def query_plugins(tab,uid):
-    filters={"public":("COALESCE(v.published,0)=1",()),"my-public":("p.owner_id=? AND COALESCE(v.published,0)=1",(uid,)),"my-private":("p.owner_id=? AND COALESCE(v.published,0)=0",(uid,)),"installed":("i.enabled=1 AND (p.owner_id=? OR COALESCE(v.published,0)=1)",(uid,))}
+    filters={"public":("COALESCE(v.published,0)=1",()),"my-public":("p.owner_id=? AND COALESCE(v.published,0)=1",(uid,)),"my-private":("p.owner_id=? AND COALESCE(v.published,0) IN (0,2)",(uid,)),"installed":("i.enabled=1 AND COALESCE(v.published,0)>=0 AND (p.owner_id=? OR COALESCE(v.published,0)=1)",(uid,))}
     if tab not in filters: raise HTTPException(400,"Unknown tab")
     where,args=filters[tab]
     with tx("plugins") as sql:
@@ -564,10 +601,10 @@ def list_plugins(tab:str="my-private",uid=Depends(user)):
 def publish_plugin(plugin_id:str,public:bool=False,confirm:bool=False,uid=Depends(user)):
     if public and not confirm: raise HTTPException(400,"Explicit publish confirmation required")
     with tx("plugins",lock=True) as sql:
-        row=sql("SELECT owner_id FROM plugin_catalog WHERE id=?",(plugin_id,)).fetchone()
-        if not row or row["owner_id"]!=uid: raise HTTPException(404,"Plugin not found")
-        sql("INSERT INTO plugin_publication(plugin_id,published) VALUES (?,?) ON CONFLICT(plugin_id) DO UPDATE SET published=?",(plugin_id,int(public),int(public)))
-    return {"visibility":"public" if public else "private"}
+        row=sql("SELECT p.owner_id,COALESCE(v.published,0) AS published FROM plugin_catalog p LEFT JOIN plugin_publication v ON v.plugin_id=p.id WHERE p.id=?",(plugin_id,)).fetchone()
+        if not row or row["owner_id"]!=uid or row["published"]<0: raise HTTPException(404,"Plugin not found")
+        sql("INSERT INTO plugin_publication(plugin_id,published) VALUES (?,?) ON CONFLICT(plugin_id) DO UPDATE SET published=?",(plugin_id,2 if public else 0,2 if public else 0))
+    return {"visibility":"pending" if public else "private"}
 
 
 @app.put("/v1/plugins/{plugin_id}/installation")
@@ -575,7 +612,7 @@ def enable_plugin(plugin_id:str,confirm:bool=False,uid=Depends(user)):
     if not confirm: raise HTTPException(400,"Explicit installation confirmation required")
     with tx("plugins",lock=True) as sql:
         row=sql("SELECT p.owner_id,COALESCE(v.published,0) AS published FROM plugin_catalog p LEFT JOIN plugin_publication v ON p.id=v.plugin_id WHERE p.id=?",(plugin_id,)).fetchone()
-        if not row or (row["owner_id"]!=uid and not row["published"]): raise HTTPException(404,"Plugin not found")
+        if not row or row["published"]<0 or (row["owner_id"]!=uid and row["published"]!=1): raise HTTPException(404,"Plugin not found")
         sql("INSERT INTO plugin_installations(plugin_id,user_id,enabled) VALUES (?,?,1) ON CONFLICT(plugin_id,user_id) DO UPDATE SET enabled=1",(plugin_id,uid))
     return {"installed":True,"execution_authorized":False}
 
@@ -608,3 +645,8 @@ def scoped_install_skill(skill_id:str,uid=Depends(scoped_user)):
 @app.delete("/v1/users/{username}/skills/{skill_id}/installation")
 def scoped_uninstall_skill(skill_id:str,uid=Depends(scoped_user)):
     return uninstall(skill_id,uid)
+
+# Attach moderation endpoints only after all application functions exist.
+import sys as _sys
+from moderation import install_moderation, moderation_schema, plugin_status
+install_moderation(app,_sys.modules[__name__])
