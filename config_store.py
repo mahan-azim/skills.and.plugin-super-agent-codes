@@ -70,7 +70,7 @@ def accounts(config):
             # Railway private networking encrypts traffic between services with WireGuard.
             # The exception is deliberately limited to the dedicated, internal Sia gateway.
             private_sia = provider == "SIA" and endpoint.rstrip("/") == "http://sia-s3d.railway.internal:8000"
-            private_upload = provider == "UPLOAD_VOLUME" and endpoint.rstrip("/") in ("http://skills.and.plugin-super-agent-upload.railway.internal:8081","http://skills-and-plugin-super-agent-upload.railway.internal:8081")
+            private_upload = provider == "UPLOAD_VOLUME" and endpoint.rstrip("/") in ("http://skills.and.plugin-super-agent-upload.railway.internal:8081","http://skills-and-plugin-super-agent-upload.railway.internal:8081","http://skillsandplugin-super-agent-uplo.railway.internal:8081")
             if provider=="UPLOAD_VOLUME" and not private_upload: raise ValueError("Upload volume requires its dedicated private node")
             if (url.scheme != "https" and not private_sia and not private_upload) or not url.hostname or url.username or url.password or url.query or url.fragment:
                 raise ValueError(f"{provider}: HTTPS endpoint required")

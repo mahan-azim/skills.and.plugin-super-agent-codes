@@ -13,6 +13,8 @@ ACCOUNTS=accounts(CFG)
 PLANS=plan_limits(CFG)
 SIA_READY={}
 STORAGE_READY={}
+STORAGE_CHECKED_AT={}
+NODE_HEALTH={}
 API_ACCESS_KEY=os.getenv('SKILLS_API_KEY','')
 
 def valid_api_key(key):
@@ -88,6 +90,7 @@ def init():
             except Exception:
                 STORAGE_READY[account.id]=False
                 log.warning("STORAGE_NOT_READY %s",account.id)
+        if account.kind=="s3": STORAGE_CHECKED_AT[account.id]=time.monotonic()
     if os.getenv("SKILLS_SIA_PROBE", "").lower()=="true":
         for account in ACCOUNTS:
             if account.provider=="SIA" and account.index==0 and SIA_READY.get(account.id):
@@ -287,17 +290,37 @@ async def upload(request:Request,name:str,skill_id:str|None=None,uid=Depends(use
     return await asyncio.to_thread(store_version,uid,name,data,digest,skill_id)
 
 def storage_write_ready(account,size):
-    if account.kind=="s3": return STORAGE_READY.get(account.id,False)
+    now=time.monotonic()
+    if account.kind=="s3":
+        if now-STORAGE_CHECKED_AT.get(account.id,-1e9)>=60:
+            try:
+                s3_client(account,timeout=3).head_bucket(Bucket=account.bucket)
+                STORAGE_READY[account.id]=True
+            except Exception: STORAGE_READY[account.id]=False
+            STORAGE_CHECKED_AT[account.id]=now
+        return STORAGE_READY.get(account.id,False)
     if account.provider!="UPLOAD_VOLUME": return True
-    try:
-        import requests
-        with requests.Session() as session:
-            session.trust_env=False
-            response=session.get(account.endpoint+"/health",headers={"Authorization":"Bearer "+account.node_token},timeout=(2,2),allow_redirects=False)
-            if response.status_code!=200: return False
-            state=response.json()
-        return state.get("ready") is True and type(state.get("free_bytes")) is int and state["free_bytes"]>=size+1000000000
-    except Exception: return False
+    checked,state=NODE_HEALTH.get(account.id,(-1e9,{}))
+    if now-checked>=15:
+        state={}
+        try:
+            import requests
+            with requests.Session() as session:
+                session.trust_env=False
+                response=session.get(account.endpoint+"/health",headers={"Authorization":"Bearer "+account.node_token},timeout=(2,2),allow_redirects=False)
+                if response.status_code==200: state=response.json()
+        except Exception: pass
+        NODE_HEALTH[account.id]=(now,state)
+    return state.get("ok") is True and type(state.get("free_bytes")) is int and state["free_bytes"]>=MAX_ZIP+1000000000
+
+
+def choose_write_storage(configured,used,size):
+    from config_store import PRIORITIES
+    for account in sorted(configured,key=lambda a:(a.priority or PRIORITIES.get(a.provider,100),a.index)):
+        # Full destinations are not contacted; their existing files remain readable.
+        if select_storage([account],used,size) is None: continue
+        if storage_write_ready(account,size): return account
+    return None
 
 
 def store_version(uid,name,data,digest,skill_id):
@@ -315,7 +338,7 @@ def store_version(uid,name,data,digest,skill_id):
             if existing["state"]!="ready" or existing["size_bytes"]!=size: raise HTTPException(503,"Upload unavailable")
         else:
             rows=sql("SELECT provider,COALESCE(SUM(size_bytes),0) AS n FROM objects GROUP BY provider").fetchall()
-            account=select_storage([a for a in ACCOUNTS if storage_write_ready(a,size)],{r["provider"]:r["n"] for r in rows},size)
+            account=choose_write_storage(ACCOUNTS,{r["provider"]:r["n"] for r in rows},size)
             if account is None: raise HTTPException(503,"No storage capacity configured")
             sql("INSERT INTO objects(sha256,provider,object_key,size_bytes,state) VALUES (?,?,?,?,?)",(digest,account.id,key,size,"pending"))
         if skill_id:
@@ -555,3 +578,17 @@ def scoped_list_plugins(tab:str="my-private",uid=Depends(scoped_user)):
 @app.post("/v1/users/{username}/plugins")
 def scoped_upload_plugin(body:PluginInput,uid=Depends(scoped_user)):
     return register_plugin(body,uid)
+
+@app.get("/v1/users/{username}/skills/{skill_id}/download")
+def scoped_download_skill(skill_id:str,uid=Depends(scoped_user)):
+    return download(skill_id,uid)
+
+
+@app.put("/v1/users/{username}/skills/{skill_id}/installation")
+def scoped_install_skill(skill_id:str,uid=Depends(scoped_user)):
+    return install(skill_id,uid)
+
+
+@app.delete("/v1/users/{username}/skills/{skill_id}/installation")
+def scoped_uninstall_skill(skill_id:str,uid=Depends(scoped_user)):
+    return uninstall(skill_id,uid)

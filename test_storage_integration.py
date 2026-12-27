@@ -24,6 +24,15 @@ class StorageIntegrationTests(unittest.TestCase):
         with patch.object(service,"s3_client",return_value=client),patch.object(service,"backend",return_value=b"bad"):
             self.assertFalse(service.sia_probe(account))
         client.put_object.assert_not_called()
+    def test_skip_full_before_network_check(self):
+        first=Account("SIA",0,"s3","https://example.test","a","fake","fake","us-east-1","",100,10)
+        second=Account("RAILWAY",0,"s3","https://example.test","b","fake","fake","us-east-1","",100,20)
+        with patch.object(service,"storage_write_ready",return_value=True) as ready:
+            self.assertEqual(service.choose_write_storage([first,second],{first.id:100},1),second)
+            ready.assert_called_once_with(second,1)
+        with patch.object(service,"storage_write_ready",return_value=True) as ready:
+            self.assertEqual(service.choose_write_storage([first,second],{first.id:100,second.id:100},1),None)
+            ready.assert_not_called()
     def test_plugins_database_separate(self):
         with tempfile.TemporaryDirectory() as temp:
             dev={k:str(Path(temp)/(k+".db")) for k in ("auth","skills","plugins")}
