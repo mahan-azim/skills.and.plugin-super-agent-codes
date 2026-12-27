@@ -3,7 +3,7 @@ from pathlib import PurePosixPath
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-PROVIDERS = ("RAILWAY", "SIA", "IBM", "CLOUDFLARE", "ORACLE", "VOLUME", "UPLOAD_VOLUME")
+PROVIDERS = ("RAILWAY", "SIA", "IBM", "CLOUDFLARE", "ORACLE", "VOLUME", "UPLOAD_VOLUME", "ACCOUNT_VOLUME")
 # Prefer dedicated private object storage over the single local disk.
 VOLUME_ROOT = "/data/skills-objects"
 PRIORITIES = {name:(i+1)*10 for i,name in enumerate(PROVIDERS)}
@@ -49,7 +49,7 @@ def accounts(config):
                          if v is True and (m := re.fullmatch(prefix + r"ENABLED_(\d+)", k)))
         if not indexes: continue
         if indexes != [0]:
-            allowed = provider not in ("RAILWAY","VOLUME","UPLOAD_VOLUME") and config.get("STORAGE_ALLOW_MULTIPLE_ACCOUNTS_"+provider) is True
+            allowed = provider not in ("RAILWAY","VOLUME","UPLOAD_VOLUME","ACCOUNT_VOLUME") and config.get("STORAGE_ALLOW_MULTIPLE_ACCOUNTS_"+provider) is True
             if len(indexes)>1 and not allowed:
                 raise ValueError(f"{provider}: multiple accounts are disabled")
             if not allowed or any(config.get(prefix+f"ACCOUNT_TYPE_{i}") != "paid"
@@ -71,18 +71,19 @@ def accounts(config):
             # The exception is deliberately limited to the dedicated, internal Sia gateway.
             private_sia = provider == "SIA" and endpoint.rstrip("/") == "http://sia-s3d.railway.internal:8000"
             private_upload = provider == "UPLOAD_VOLUME" and endpoint.rstrip("/") in ("http://skills.and.plugin-super-agent-upload.railway.internal:8081","http://skills-and-plugin-super-agent-upload.railway.internal:8081","http://skillsandplugin-super-agent-uplo.railway.internal:8081")
-            if provider=="UPLOAD_VOLUME" and not private_upload: raise ValueError("Upload volume requires its dedicated private node")
-            if (url.scheme != "https" and not private_sia and not private_upload) or not url.hostname or url.username or url.password or url.query or url.fragment:
+            private_account = provider == "ACCOUNT_VOLUME" and endpoint.rstrip("/") == "http://super-agent-2027.railway.internal:8081"
+            if provider in ("UPLOAD_VOLUME","ACCOUNT_VOLUME") and not (private_upload or private_account): raise ValueError("Volume requires its dedicated private node")
+            if (url.scheme != "https" and not private_sia and not private_upload and not private_account) or not url.hostname or url.username or url.password or url.query or url.fragment:
                 raise ValueError(f"{provider}: HTTPS endpoint required")
             kind=val("TYPE","s3")
-            if kind not in ("s3","node") or (provider not in ("ORACLE","UPLOAD_VOLUME") and kind=="node") or (provider=="UPLOAD_VOLUME" and kind!="node"):
+            if kind not in ("s3","node") or (provider not in ("ORACLE","UPLOAD_VOLUME","ACCOUNT_VOLUME") and kind=="node") or (provider in ("UPLOAD_VOLUME","ACCOUNT_VOLUME") and kind!="node"):
                 raise ValueError(f"{provider}: invalid storage type")
             if kind=="s3" and not all((val("BUCKET"),val("ACCESS_KEY"),val("SECRET_KEY"))):
                 raise ValueError(f"{provider}: missing S3 credentials")
-            if kind=="node" and len(val("NODE_TOKEN"))<32: raise ValueError("Oracle node token required")
+            if kind=="node" and len(val("NODE_TOKEN"))<32: raise ValueError("Private storage node token required")
             limit=val("MAX_BYTES",0)
             if type(limit) is not int or limit<=0: raise ValueError(f"{provider}: capacity must be positive")
-            if provider=="UPLOAD_VOLUME" and limit>4000000000: raise ValueError("Upload volume must preserve 1 GB of its 5 GB volume")
+            if provider in ("UPLOAD_VOLUME","ACCOUNT_VOLUME") and limit>4000000000: raise ValueError("Upload volume must preserve 1 GB of its 5 GB volume")
             a=Account(provider,i,kind,endpoint.rstrip("/"),val("BUCKET"),val("ACCESS_KEY"),
                       val("SECRET_KEY"),val("REGION","auto"),val("NODE_TOKEN"),limit,priority)
             if any(x.endpoint==a.endpoint and x.bucket==a.bucket for x in result):

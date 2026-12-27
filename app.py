@@ -5,6 +5,7 @@ import hmac, re, tempfile, io, zipfile, threading, secrets, ipaddress
 from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field
 from pathlib import Path
+from github_assets import fetch_logo, check_reader, AssetUnavailable, AssetMissing, AssetInvalid
 from config_store import load_config, accounts, plan_limits, validate_zip, select_storage, MAX_ZIP
 app=FastAPI(title="SuperAgent Skills and Plugins API",version="0.3.0")
 log=logging.getLogger(__name__)
@@ -91,6 +92,8 @@ def init():
                 STORAGE_READY[account.id]=False
                 log.warning("STORAGE_NOT_READY %s",account.id)
         if account.kind=="s3": STORAGE_CHECKED_AT[account.id]=time.monotonic()
+    if all(os.getenv(k) for k in ("ASSETS_GITHUB_APP_ID","ASSETS_GITHUB_INSTALLATION_ID","ASSETS_GITHUB_PRIVATE_KEY","ASSETS_GITHUB_REPO")):
+        threading.Thread(target=lambda:log.warning("CONNECTOR_ASSETS_READER_READY" if check_reader() else "CONNECTOR_ASSETS_READER_NOT_READY"),daemon=True).start()
     if os.getenv("SKILLS_SIA_PROBE", "").lower()=="true":
         for account in ACCOUNTS:
             if account.provider=="SIA" and account.index==0 and SIA_READY.get(account.id):
@@ -252,6 +255,19 @@ def backend(account,key,method,data=None):
 def health():
     return {"ok":True,"auth_database_configured":bool(DB["auth"] or DEV["auth"]),"skills_database_configured":bool(DB["skills"] or DEV["skills"]),"auth_configured":bool(CFG.get("GOOGLE_CLIENT_ID")),"storage_configured":len(ACCOUNTS),"sia_ready":any(SIA_READY.values())}
 
+@app.get("/v1/assets/connectors/{slug}/{filename}")
+def connector_logo(slug: str, filename: str):
+    try:
+        data, mime = fetch_logo(slug, filename)
+    except AssetInvalid:
+        raise HTTPException(400,"Invalid connector logo")
+    except AssetMissing:
+        raise HTTPException(404,"Connector logo not found")
+    except AssetUnavailable:
+        raise HTTPException(503,"Asset reader unavailable")
+    return Response(data, media_type=mime, headers={"Cache-Control":"private, max-age=300", "X-Content-Type-Options":"nosniff", "Content-Security-Policy":"default-src 'none'; sandbox", "X-Frame-Options":"DENY"})
+
+
 @app.get("/v1/me")
 def me(uid=Depends(user)):
     plan=get_plan(uid)
@@ -299,7 +315,7 @@ def storage_write_ready(account,size):
             except Exception: STORAGE_READY[account.id]=False
             STORAGE_CHECKED_AT[account.id]=now
         return STORAGE_READY.get(account.id,False)
-    if account.provider!="UPLOAD_VOLUME": return True
+    if account.provider not in ("UPLOAD_VOLUME","ACCOUNT_VOLUME"): return True
     checked,state=NODE_HEALTH.get(account.id,(-1e9,{}))
     if now-checked>=15:
         state={}

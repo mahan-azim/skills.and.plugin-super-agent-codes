@@ -22,3 +22,6 @@ Pending uploads reserve capacity; administrator reconciliation required for ambi
 Before public release, implement moderation, rate limiting, backup, account deletion and pending-object reconciliation, and test real OAuth/provider/DB access. Desktop UI integration and official Skill Creator package installation still pending.
 
 python -m unittest -v test_config test_api
+
+### Account volume and connector logos
+The account private storage node is a separate destination, ACCOUNT_VOLUME, on http://super-agent-2027.railway.internal:8081. Configure one node token and at most 4 GB; never expose this port publicly. Logo reader accepts only curated connectors/<slug>/logo.png|jpg|jpeg|svg from the exact assets repository, maximum 256 KiB. Configure ASSETS_GITHUB_APP_ID, ASSETS_GITHUB_INSTALLATION_ID, ASSETS_GITHUB_PRIVATE_KEY (PEM), and ASSETS_GITHUB_REPO on the API only. No user token or database credential is forwarded to GitHub. Logos are available through the existing application gate at /v1/assets/connectors/<slug>/<filename>.

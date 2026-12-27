@@ -29,6 +29,13 @@ class ConfigTests(unittest.TestCase):
         for bad in ("http://other.railway.internal:8081","https://outside.test","http://skills.and.plugin-super-agent-upload.railway.internal:8080"):
             with self.assertRaises(ValueError): accounts(dict(c,STORAGE_UPLOAD_VOLUME_ENDPOINT_0=bad))
         with self.assertRaises(ValueError): accounts(dict(c,STORAGE_UPLOAD_VOLUME_MAX_BYTES_0=5000000000))
+    def test_account_volume_private_and_reserved(self):
+        c={"STORAGE_ACCOUNT_VOLUME_ENABLED_0":True,"STORAGE_ACCOUNT_VOLUME_ENDPOINT_0":"http://super-agent-2027.railway.internal:8081","STORAGE_ACCOUNT_VOLUME_TYPE_0":"node","STORAGE_ACCOUNT_VOLUME_NODE_TOKEN_0":"x"*64,"STORAGE_ACCOUNT_VOLUME_MAX_BYTES_0":4000000000}
+        self.assertEqual(accounts(c)[0].provider,"ACCOUNT_VOLUME")
+        self.assertEqual(accounts(c)[0].priority,80)
+        for bad in ("http://other.railway.internal:8081","https://outside.test","http://super-agent-2027.railway.internal:8080"):
+            with self.assertRaises(ValueError): accounts(dict(c,STORAGE_ACCOUNT_VOLUME_ENDPOINT_0=bad))
+        with self.assertRaises(ValueError): accounts(dict(c,STORAGE_ACCOUNT_VOLUME_MAX_BYTES_0=5000000000))
     def test_limits(self):
         a=accounts(self.config()); self.assertIsNone(select_storage(a,{"cloudflare-0":95},6)); self.assertEqual(select_storage(a,{},100).id,"cloudflare-0")
     def test_priority_and_volume(self):
