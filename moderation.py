@@ -35,31 +35,18 @@ def install_moderation(app,service):
     def mcp_auth(request):
         expected=configured_email()
         key=request.headers.get("authorization","")
-        if key.startswith("Bearer sao_"): return actor_from_access(service,key[7:],expected)
-        if not re.fullmatch(r"Bearer sam_(?:[A-Za-z0-9_-]{43}|[A-Za-z0-9._~+/-]{86})",key): raise HTTPException(401,"Administrator review key required")
-        material=key[7:].encode("ascii")
-        digest=(hashlib.sha512(material) if len(material)==90 else hashlib.sha256(material)).hexdigest()
-        with service.tx("auth") as sql:
-            row=sql("SELECT actor_subject,verified_email,key_digest FROM admin_reviewer_key WHERE slot=1").fetchone()
-        if not row or not hmac.compare_digest(row["key_digest"],digest) or not hmac.compare_digest(row["verified_email"],expected):
-            raise HTTPException(401,"Invalid administrator review key")
-        return {"subject":row["actor_subject"],"email":expected}
-    @app.post("/v1/admin/mcp-key")
-    def issue_mcp_key(confirm:bool=False,rotate:bool=False,actor=Depends(admin)):
-        if not confirm: raise HTTPException(400,"Explicit confirmation required")
-        with service.tx("auth",lock=True) as sql:
-            if sql("SELECT slot FROM admin_reviewer_key WHERE slot=1").fetchone() and not rotate:
-                raise HTTPException(409,"Rotate explicitly")
-            alphabet=string.ascii_letters+string.digits+"-._~+/"
-            key="sam_"+"".join(secrets.choice(alphabet) for _ in range(86))
-            digest=hashlib.sha512(key.encode("ascii")).hexdigest()
-            sql("INSERT INTO admin_reviewer_key(slot,actor_subject,verified_email,key_digest) VALUES (1,?,?,?) ON CONFLICT(slot) DO UPDATE SET actor_subject=?,verified_email=?,key_digest=?",(actor["subject"],actor["email"],digest,actor["subject"],actor["email"],digest))
-        return JSONResponse({"review_key":key},headers={"Cache-Control":"no-store","Pragma":"no-cache"})
-    @app.delete("/v1/admin/mcp-key")
-    def revoke_mcp_key(confirm:bool=False,actor=Depends(admin)):
-        if not confirm: raise HTTPException(400,"Explicit confirmation required")
-        with service.tx("auth",lock=True) as sql: sql("DELETE FROM admin_reviewer_key WHERE slot=1")
-        return {"revoked":True}
+        if key.startswith("Bearer sao_"):
+            return actor_from_access(service,key[7:],expected)
+        if not re.fullmatch(r"Bearer sam_[A-Za-z0-9._~+/-]{508}",key):
+            raise HTTPException(401,"Administrator review key required")
+        hashes={os.getenv(name,"").strip().lower() for name in ("SKILLS-AND-PLUGINS-ADMIN-KEY-SHA512","SKILLS_ADMIN_KEY_SHA512") if os.getenv(name,"").strip()}
+        if len(hashes)!=1: raise HTTPException(503,"Administrator review credential not configured")
+        expected_hash=next(iter(hashes))
+        if not re.fullmatch(r"[a-f0-9]{128}",expected_hash): raise HTTPException(503,"Administrator review credential not configured")
+        supplied_hash=hashlib.sha512(key[7:].encode("ascii")).hexdigest()
+        if not hmac.compare_digest(supplied_hash,expected_hash): raise HTTPException(401,"Invalid administrator review key")
+        # An operator-supplied delegation credential, never a self-registered user key.
+        return {"subject":"manual-admin:"+hashlib.sha256(expected.encode()).hexdigest(),"email":expected}
     def record(sql,kind,submission_id):
         if kind=="skill":
             r=sql("SELECT s.id,s.name,s.visibility,v.version,o.sha256,o.provider,o.object_key,o.size_bytes FROM skills s JOIN versions v ON v.skill_id=s.id JOIN objects o ON o.sha256=v.sha256 WHERE s.id=? AND v.version=(SELECT MAX(version) FROM versions WHERE skill_id=s.id) AND o.state='ready'",(submission_id,)).fetchone()

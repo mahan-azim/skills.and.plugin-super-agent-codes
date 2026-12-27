@@ -16,7 +16,7 @@ class OAuthFlow(APITest):
         data={"grant_type":"authorization_code","code":code,"code_verifier":verifier,"client_id":CLIENT,"redirect_uri":CALLBACK,"resource":RESOURCE,**kwargs}
         return self.client.post("/oauth/token",data=data)
     def test_oauth_flow_and_replay(self):
-        with patch.dict(os.environ,{"SKILLS-AND-PLUGINS-ADMIN-EMAIL":"admin@example.com"}),patch.object(service,"google_identity",return_value={"sub":"admin-sub","email":"admin@example.com","email_verified":True}):
+        with patch.dict(os.environ,{"SKILLS-AND-PLUGINS-ADMIN-EMAIL":"admin@example.com","ADMIN_OAUTH_ENABLED":"true"}),patch.object(service,"google_identity",return_value={"sub":"admin-sub","email":"admin@example.com","email_verified":True}):
             meta=self.client.get("/.well-known/oauth-authorization-server").json()
             self.assertTrue(meta["authorization_response_iss_parameter_supported"])
             self.assertEqual(self.client.get("/.well-known/oauth-protected-resource/mcp/admin").json()["resource"],RESOURCE)
@@ -43,7 +43,7 @@ class OAuthFlow(APITest):
             hdr["Authorization"]="Bearer "+newer.json()["access_token"]
             self.assertEqual(self.client.post("/mcp/admin",headers=hdr,json={"jsonrpc":"2.0","id":1,"method":"tools/list"}).status_code,401)
     def test_admin_only_and_deny(self):
-        with patch.dict(os.environ,{"SKILLS-AND-PLUGINS-ADMIN-EMAIL":"admin@example.com"}):
+        with patch.dict(os.environ,{"SKILLS-AND-PLUGINS-ADMIN-EMAIL":"admin@example.com","ADMIN_OAUTH_ENABLED":"true"}):
             verifier="x"*43;ticket=self.begin(verifier)
             with patch.object(service,"google_identity",return_value={"sub":"other","email":"other@example.com","email_verified":True}):
                 self.assertEqual(self.client.post("/v1/admin/oauth/consent",json={"ticket":ticket,"allow":True}).status_code,403)

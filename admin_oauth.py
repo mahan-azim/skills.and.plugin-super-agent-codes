@@ -1,5 +1,5 @@
 """Narrow OAuth 2.1 authorization-code + PKCE adapter for the existing verified Google admin."""
-import base64, hashlib, hmac, re, secrets, time
+import base64, hashlib, hmac, os, re, secrets, time
 from urllib.parse import parse_qs, urlencode
 from fastapi import Request, HTTPException, Header
 from fastapi.responses import JSONResponse, RedirectResponse
@@ -15,6 +15,8 @@ SCOPE="review:manage"
 HEADERS={"Cache-Control":"no-store","Pragma":"no-cache","Referrer-Policy":"no-referrer"}
 PKCE=re.compile(r"[A-Za-z0-9_-]{43}\Z")
 VERIFIER=re.compile(r"[A-Za-z0-9._~-]{43,128}\Z")
+
+def oauth_enabled(): return os.getenv('ADMIN_OAUTH_ENABLED','').lower()=='true'
 
 def digest(value): return hashlib.sha256(value.encode("ascii")).hexdigest()
 def opaque(prefix): return prefix+secrets.token_urlsafe(32)
@@ -44,6 +46,7 @@ async def read_form(request):
     return {k:v[0] for k,v in data.items()}
 
 def actor_from_access(service,token,expected_email):
+    if not oauth_enabled(): raise HTTPException(401,"OAuth disabled")
     if not re.fullmatch(r"sao_[A-Za-z0-9_-]{43}",token): raise HTTPException(401,"Invalid OAuth token")
     with service.tx("auth") as sql:
         row=sql("SELECT actor_subject,verified_email,client_id,resource,scope,expires FROM admin_oauth_access WHERE token_hash=?",(digest(token),)).fetchone()
@@ -69,6 +72,7 @@ def install_oauth(app,service,admin,configured_email):
         if any(len(q.getlist(k))!=1 for k in q.keys()): return RedirectResponse(callback(state,error="invalid_request"),303,headers=HEADERS)
         if q.get("response_type")!="code" or q.get("response_mode","query")!="query" or q.get("code_challenge_method")!="S256" or not PKCE.fullmatch(q.get("code_challenge","")) or q.get("resource")!=RESOURCE or q.get("scope",SCOPE)!=SCOPE:
             return RedirectResponse(callback(state,error="invalid_request"),303,headers=HEADERS)
+        if not oauth_enabled(): return RedirectResponse(callback(state,error="temporarily_unavailable"),303,headers=HEADERS)
         try: configured_email()
         except HTTPException: return RedirectResponse(callback(state,error="temporarily_unavailable"),303,headers=HEADERS)
         ticket=opaque("st_");now=int(time.time())
@@ -84,6 +88,7 @@ def install_oauth(app,service,admin,configured_email):
     from fastapi import Depends
     @app.post("/v1/admin/oauth/consent")
     def consent(body:Consent,actor=Depends(admin)):
+        if not oauth_enabled(): raise HTTPException(503,"OAuth disabled")
         now=int(time.time())
         with service.tx("auth",lock=True) as sql:
             row=sql("SELECT * FROM admin_oauth_requests WHERE ticket_hash=?",(digest(body.ticket),)).fetchone()
@@ -104,6 +109,7 @@ def install_oauth(app,service,admin,configured_email):
         sql("DELETE FROM admin_oauth_refresh WHERE family=?",(family,))
     @app.post("/oauth/token")
     async def token(request:Request):
+        if not oauth_enabled(): return respond_error("temporarily_unavailable",503)
         try: data=await read_form(request)
         except Exception: return respond_error("invalid_request")
         if request.headers.get("authorization") or data.get("client_id")!=CLIENT or "client_secret" in data: return respond_error("invalid_client",401)

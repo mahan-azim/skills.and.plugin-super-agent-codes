@@ -20,14 +20,15 @@ class ModerationTests(APITest):
             self.assertEqual(self.client.post("/v1/admin/decision/skill/"+sid,json=args).status_code,200)
             self.assertEqual(self.client.get("/v1/skills/"+sid+"/download").status_code,404)
             self.assertEqual(self.client.post("/v1/skills/"+sid+"/visibility?public=true&confirm=true").status_code,404)
-            response=self.client.post("/v1/admin/mcp-key?confirm=true")
-            self.assertEqual(response.status_code,200)
-            key=response.json()["review_key"]
-            self.assertRegex(key,r"^sam_[A-Za-z0-9._~+/-]{86}$")
+            self.assertEqual(self.client.post("/v1/admin/mcp-key?confirm=true").status_code,404)
+            self.assertEqual(self.client.delete("/v1/admin/mcp-key?confirm=true").status_code,404)
             import hashlib
-            with service.tx("auth") as sql:
-                self.assertEqual(sql("SELECT key_digest FROM admin_reviewer_key WHERE slot=1").fetchone()["key_digest"],hashlib.sha512(key.encode()).hexdigest())
-            headers={"Authorization":"Bearer "+key,"Accept":"application/json, text/event-stream"}
-            self.assertEqual(self.client.post("/mcp/admin",headers=headers,json={"jsonrpc":"2.0","id":1,"method":"tools/list"}).status_code,200)
-            self.assertEqual(self.client.post("/v1/admin/mcp-key?confirm=true").status_code,409)
-            self.assertEqual(self.client.delete("/v1/admin/mcp-key?confirm=true").status_code,200)
+            key="sam_"+"x"*508
+            key_hash=hashlib.sha512(key.encode()).hexdigest()
+            with patch.dict(os.environ,{"SKILLS-AND-PLUGINS-ADMIN-KEY-SHA512":key_hash}):
+                headers={"Authorization":"Bearer "+key,"Accept":"application/json, text/event-stream"}
+                self.assertEqual(self.client.post("/mcp/admin",headers=headers,json={"jsonrpc":"2.0","id":1,"method":"tools/list"}).status_code,200)
+                headers["Authorization"]="Bearer sam_"+"x"*43
+                self.assertEqual(self.client.post("/mcp/admin",headers=headers,json={"jsonrpc":"2.0","id":1,"method":"tools/list"}).status_code,401)
+                headers["Authorization"]="Bearer sam_"+"y"*508
+                self.assertEqual(self.client.post("/mcp/admin",headers=headers,json={"jsonrpc":"2.0","id":1,"method":"tools/list"}).status_code,401)
