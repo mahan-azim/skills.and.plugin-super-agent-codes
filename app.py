@@ -1,10 +1,12 @@
 import os, uuid, contextlib, sqlite3, logging, hashlib, asyncio, time
 from fastapi import FastAPI, Request, Header, HTTPException, Depends
 from fastapi.responses import Response, JSONResponse
-import hmac, re, tempfile, io, zipfile, threading
+import hmac, re, tempfile, io, zipfile, threading, secrets, ipaddress
+from urllib.parse import urlsplit
+from pydantic import BaseModel, ConfigDict, Field
 from pathlib import Path
 from config_store import load_config, accounts, plan_limits, validate_zip, select_storage, MAX_ZIP
-app=FastAPI(title="SuperAgent Skills API",version="0.2.0")
+app=FastAPI(title="SuperAgent Skills and Plugins API",version="0.3.0")
 log=logging.getLogger(__name__)
 CFG=load_config()
 ACCOUNTS=accounts(CFG)
@@ -59,6 +61,8 @@ def init():
         raise RuntimeError("Two separate databases are required")
     with tx("auth") as sql:
         sql("""CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, google_subject TEXT NOT NULL UNIQUE, plan TEXT NOT NULL DEFAULT 'free')""")
+        sql("""CREATE TABLE IF NOT EXISTS user_profiles (user_id TEXT PRIMARY KEY REFERENCES users(id), username TEXT NOT NULL UNIQUE)""")
+        sql("""CREATE TABLE IF NOT EXISTS user_api_keys (user_id TEXT PRIMARY KEY REFERENCES users(id), key_digest TEXT NOT NULL UNIQUE)""")
     with tx() as sql:
         sql("""CREATE TABLE IF NOT EXISTS skills (id TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL, visibility TEXT NOT NULL DEFAULT 'private')""")
         sql("""CREATE TABLE IF NOT EXISTS objects (sha256 TEXT PRIMARY KEY, provider TEXT NOT NULL, object_key TEXT NOT NULL UNIQUE, size_bytes BIGINT NOT NULL, state TEXT NOT NULL)""")
@@ -95,6 +99,7 @@ def init_plugins():
         sql("""CREATE TABLE IF NOT EXISTS plugin_catalog (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, name TEXT NOT NULL, connection_type TEXT NOT NULL, public_endpoint TEXT, version TEXT NOT NULL DEFAULT '1')""")
         sql("""CREATE TABLE IF NOT EXISTS plugin_installations (plugin_id TEXT NOT NULL REFERENCES plugin_catalog(id), user_id TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(plugin_id,user_id))""")
         sql("CREATE INDEX IF NOT EXISTS plugin_installations_user_idx ON plugin_installations(user_id)")
+        sql("""CREATE TABLE IF NOT EXISTS plugin_publication (plugin_id TEXT PRIMARY KEY REFERENCES plugin_catalog(id), published INTEGER NOT NULL DEFAULT 0)""")
         sql("""CREATE TABLE IF NOT EXISTS plugin_logos (plugin_id TEXT PRIMARY KEY REFERENCES plugin_catalog(id), mime_type TEXT NOT NULL CHECK(mime_type IN ('image/png','image/webp')), provider TEXT NOT NULL, object_key TEXT NOT NULL UNIQUE, sha256 TEXT NOT NULL, size_bytes BIGINT NOT NULL CHECK(size_bytes BETWEEN 1 AND 262144))""")
     log.warning("PLUGIN_CATALOG_READY")
 
@@ -217,17 +222,19 @@ def backend(account,key,method,data=None):
         raise ValueError("Unsupported storage operation")
     if account.kind=="node":
         import requests
-        response=requests.request(method,account.endpoint+"/objects/"+key,headers={"Authorization":"Bearer "+account.node_token},data=data,timeout=(10,60),allow_redirects=False,stream=method=="GET")
+        session=requests.Session(); session.trust_env=False
+        response=session.request(method,account.endpoint+"/objects/"+key,headers={"Authorization":"Bearer "+account.node_token},data=data,timeout=(10,60),allow_redirects=False,stream=method=="GET")
         response.raise_for_status()
         if response.status_code not in (200,201,204): raise RuntimeError("Storage response")
         if method=="GET":
-            with response:
+            with session, response:
                 chunks=[]; total=0
                 for chunk in response.iter_content(65536):
                     total+=len(chunk)
                     if total>MAX_ZIP: raise RuntimeError("Object too large")
                     chunks.append(chunk)
                 return b"".join(chunks)
+        response.close(); session.close()
         return
     s3=s3_client(account)
     if method=="PUT":
@@ -279,6 +286,20 @@ async def upload(request:Request,name:str,skill_id:str|None=None,uid=Depends(use
     except ValueError as err: raise HTTPException(400,str(err))
     return await asyncio.to_thread(store_version,uid,name,data,digest,skill_id)
 
+def storage_write_ready(account,size):
+    if account.kind=="s3": return STORAGE_READY.get(account.id,False)
+    if account.provider!="UPLOAD_VOLUME": return True
+    try:
+        import requests
+        with requests.Session() as session:
+            session.trust_env=False
+            response=session.get(account.endpoint+"/health",headers={"Authorization":"Bearer "+account.node_token},timeout=(2,2),allow_redirects=False)
+            if response.status_code!=200: return False
+            state=response.json()
+        return state.get("ready") is True and type(state.get("free_bytes")) is int and state["free_bytes"]>=size+1000000000
+    except Exception: return False
+
+
 def store_version(uid,name,data,digest,skill_id):
     size=len(data)
     vid=str(uuid.uuid4()); key="skills/"+vid+".zip"
@@ -294,7 +315,7 @@ def store_version(uid,name,data,digest,skill_id):
             if existing["state"]!="ready" or existing["size_bytes"]!=size: raise HTTPException(503,"Upload unavailable")
         else:
             rows=sql("SELECT provider,COALESCE(SUM(size_bytes),0) AS n FROM objects GROUP BY provider").fetchall()
-            account=select_storage([a for a in ACCOUNTS if a.kind!="s3" or STORAGE_READY.get(a.id,False)],{r["provider"]:r["n"] for r in rows},size)
+            account=select_storage([a for a in ACCOUNTS if storage_write_ready(a,size)],{r["provider"]:r["n"] for r in rows},size)
             if account is None: raise HTTPException(503,"No storage capacity configured")
             sql("INSERT INTO objects(sha256,provider,object_key,size_bytes,state) VALUES (?,?,?,?,?)",(digest,account.id,key,size,"pending"))
         if skill_id:
@@ -360,3 +381,177 @@ def download(skill_id:str,uid=Depends(user)):
     except Exception: raise HTTPException(503,"Storage unavailable")
     if len(data)!=row["size_bytes"] or hashlib.sha256(data).hexdigest()!=row["sha256"]: raise HTTPException(502,"Integrity check failed")
     return Response(data,media_type="application/zip",headers={"Content-Disposition":"attachment; filename=skill.zip","Cache-Control":"no-store","X-Content-Type-Options":"nosniff"})
+
+
+# Per-user API credentials are issued only through verified Google authentication.
+USERNAME_PATTERN=re.compile(r"[a-z][a-z0-9_-]{2,31}\Z")
+USER_KEY_PATTERN=re.compile(r"sa_[A-Za-z0-9_-]{43}\Z")
+RESERVED_NAMES={"admin","api","mcp","upload","health","login","docs","openapi","root","public","plugins","skills"}
+
+
+def valid_username(name):
+    return bool(USERNAME_PATTERN.fullmatch(name) and name not in RESERVED_NAMES)
+
+
+@app.put("/v1/me/username")
+def set_username(username:str,uid=Depends(user)):
+    username=username.strip().lower()
+    if not valid_username(username): raise HTTPException(400,"Invalid username")
+    with tx("auth",lock=True) as sql:
+        own=sql("SELECT username FROM user_profiles WHERE user_id=?",(uid,)).fetchone()
+        if own:
+            if own["username"]!=username: raise HTTPException(409,"Username is already assigned")
+        else:
+            if sql("SELECT user_id FROM user_profiles WHERE username=?",(username,)).fetchone(): raise HTTPException(409,"Username unavailable")
+            sql("INSERT INTO user_profiles(user_id,username) VALUES (?,?)",(uid,username))
+    return {"username":username}
+
+
+@app.get("/v1/me/credentials")
+def credential_status(uid=Depends(user)):
+    with tx("auth") as sql:
+        row=sql("SELECT p.username, k.user_id AS key_owner FROM user_profiles p LEFT JOIN user_api_keys k ON k.user_id=p.user_id WHERE p.user_id=?",(uid,)).fetchone()
+    return {"username":row["username"] if row else None,"api_key_active":bool(row and row["key_owner"])}
+
+
+@app.post("/v1/me/api-key")
+def issue_user_key(rotate:bool=False,confirm:bool=False,uid=Depends(user)):
+    with tx("auth",lock=True) as sql:
+        profile=sql("SELECT username FROM user_profiles WHERE user_id=?",(uid,)).fetchone()
+        if not profile: raise HTTPException(409,"Choose a username first")
+        existing=sql("SELECT user_id FROM user_api_keys WHERE user_id=?",(uid,)).fetchone()
+        if existing and not (rotate and confirm): raise HTTPException(409,"One active key; rotation requires confirmation")
+        key="sa_"+secrets.token_urlsafe(32)
+        digest=hashlib.sha256(key.encode("ascii")).hexdigest()
+        sql("INSERT INTO user_api_keys(user_id,key_digest) VALUES (?,?) ON CONFLICT(user_id) DO UPDATE SET key_digest=?",(uid,digest,digest))
+    return JSONResponse({"username":profile["username"],"api_key":key},headers={"Cache-Control":"no-store","Pragma":"no-cache"})
+
+
+@app.delete("/v1/me/api-key")
+def revoke_user_key(confirm:bool=False,uid=Depends(user)):
+    if not confirm: raise HTTPException(400,"Confirmation required")
+    with tx("auth",lock=True) as sql: sql("DELETE FROM user_api_keys WHERE user_id=?",(uid,))
+    return {"api_key_active":False}
+
+
+def scoped_user(username:str,authorization:str=Header(default="")):
+    if not valid_username(username) or not authorization.startswith("Bearer "):
+        raise HTTPException(401,"User authorization required")
+    key=authorization[7:]
+    if not USER_KEY_PATTERN.fullmatch(key): raise HTTPException(401,"Invalid user credentials")
+    digest=hashlib.sha256(key.encode("ascii")).hexdigest()
+    with tx("auth") as sql:
+        row=sql("SELECT p.user_id,k.key_digest FROM user_profiles p JOIN user_api_keys k ON k.user_id=p.user_id WHERE p.username=?",(username,)).fetchone()
+    if not row or not hmac.compare_digest(digest,row["key_digest"]): raise HTTPException(401,"Invalid user credentials")
+    return row["user_id"]
+
+
+@app.get("/v1/users/{username}/connect")
+def connect_user(username:str,uid=Depends(scoped_user)):
+    return {"connected":True,"username":username}
+
+
+@app.get("/v1/users/{username}/skills")
+def scoped_list_skills(tab:str="my-private",uid=Depends(scoped_user)):
+    return list_skills(tab,uid)
+
+
+@app.post("/v1/users/{username}/skills")
+async def scoped_upload_skill(request:Request,name:str,skill_id:str|None=None,uid=Depends(scoped_user)):
+    return await upload(request,name,skill_id,uid)
+
+
+class PluginInput(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    name:str=Field(min_length=1,max_length=100)
+    connection_type:str=Field(min_length=1,max_length=16)
+    public_endpoint:str=Field(min_length=1,max_length=512)
+    version:str=Field(default="1",min_length=1,max_length=32)
+
+
+def plugin_endpoint(value):
+    try:
+        u=urlsplit(value)
+        host=u.hostname
+        if u.scheme!="https" or not host or u.username or u.password or u.query or u.fragment or any(ord(c)<33 or ord(c)>126 for c in value): raise ValueError()
+        if host=="localhost" or host.endswith((".localhost",".local",".internal")) or "." not in host: raise ValueError()
+        if u.port not in (None,443): raise ValueError()
+        try: ip=ipaddress.ip_address(host)
+        except ValueError: pass
+        else:
+            if not ip.is_global: raise ValueError()
+        return value
+    except (ValueError,TypeError): raise HTTPException(400,"Public HTTPS endpoint without credentials or query required")
+
+
+def validate_plugin(body):
+    name=body.name.strip(); version=body.version.strip()
+    if not name or not version or any(ord(c)<32 for c in name+version): raise HTTPException(400,"Invalid plugin metadata")
+    if body.connection_type not in ("mcp","api"): raise HTTPException(400,"Plugin type must be mcp or api")
+    return name,body.connection_type,plugin_endpoint(body.public_endpoint),version
+
+
+def register_plugin(body,uid):
+    name,kind,endpoint,version=validate_plugin(body)
+    with tx("plugins",lock=True) as sql:
+        row=sql("SELECT id FROM plugin_catalog WHERE owner_id=? AND name=? AND connection_type=? AND public_endpoint=? AND version=?",(uid,name,kind,endpoint,version)).fetchone()
+        if row: return {"id":row["id"],"visibility":"private","created":False}
+        if sql("SELECT COUNT(*) AS n FROM plugin_catalog WHERE owner_id=?",(uid,)).fetchone()["n"]>=100: raise HTTPException(413,"Plugin limit reached")
+        pid=str(uuid.uuid4())
+        sql("INSERT INTO plugin_catalog(id,owner_id,name,connection_type,public_endpoint,version) VALUES (?,?,?,?,?,?)",(pid,uid,name,kind,endpoint,version))
+    return {"id":pid,"visibility":"private","created":True}
+
+
+def query_plugins(tab,uid):
+    filters={"public":("COALESCE(v.published,0)=1",()),"my-public":("p.owner_id=? AND COALESCE(v.published,0)=1",(uid,)),"my-private":("p.owner_id=? AND COALESCE(v.published,0)=0",(uid,)),"installed":("i.enabled=1 AND (p.owner_id=? OR COALESCE(v.published,0)=1)",(uid,))}
+    if tab not in filters: raise HTTPException(400,"Unknown tab")
+    where,args=filters[tab]
+    with tx("plugins") as sql:
+        rows=sql("SELECT p.id,p.name,p.connection_type,p.public_endpoint,p.version,COALESCE(v.published,0) AS published,COALESCE(i.enabled,0) AS installed FROM plugin_catalog p LEFT JOIN plugin_publication v ON v.plugin_id=p.id LEFT JOIN plugin_installations i ON i.plugin_id=p.id AND i.user_id=? WHERE "+where+" ORDER BY p.name LIMIT 500",(uid,)+args).fetchall()
+    return [dict(row) for row in rows]
+
+
+@app.post("/v1/plugins")
+def upload_plugin(body:PluginInput,uid=Depends(user)):
+    return register_plugin(body,uid)
+
+
+@app.get("/v1/plugins")
+def list_plugins(tab:str="my-private",uid=Depends(user)):
+    return query_plugins(tab,uid)
+
+
+@app.post("/v1/plugins/{plugin_id}/visibility")
+def publish_plugin(plugin_id:str,public:bool=False,confirm:bool=False,uid=Depends(user)):
+    if public and not confirm: raise HTTPException(400,"Explicit publish confirmation required")
+    with tx("plugins",lock=True) as sql:
+        row=sql("SELECT owner_id FROM plugin_catalog WHERE id=?",(plugin_id,)).fetchone()
+        if not row or row["owner_id"]!=uid: raise HTTPException(404,"Plugin not found")
+        sql("INSERT INTO plugin_publication(plugin_id,published) VALUES (?,?) ON CONFLICT(plugin_id) DO UPDATE SET published=?",(plugin_id,int(public),int(public)))
+    return {"visibility":"public" if public else "private"}
+
+
+@app.put("/v1/plugins/{plugin_id}/installation")
+def enable_plugin(plugin_id:str,confirm:bool=False,uid=Depends(user)):
+    if not confirm: raise HTTPException(400,"Explicit installation confirmation required")
+    with tx("plugins",lock=True) as sql:
+        row=sql("SELECT p.owner_id,COALESCE(v.published,0) AS published FROM plugin_catalog p LEFT JOIN plugin_publication v ON p.id=v.plugin_id WHERE p.id=?",(plugin_id,)).fetchone()
+        if not row or (row["owner_id"]!=uid and not row["published"]): raise HTTPException(404,"Plugin not found")
+        sql("INSERT INTO plugin_installations(plugin_id,user_id,enabled) VALUES (?,?,1) ON CONFLICT(plugin_id,user_id) DO UPDATE SET enabled=1",(plugin_id,uid))
+    return {"installed":True,"execution_authorized":False}
+
+
+@app.delete("/v1/plugins/{plugin_id}/installation")
+def disable_plugin(plugin_id:str,uid=Depends(user)):
+    with tx("plugins",lock=True) as sql: sql("UPDATE plugin_installations SET enabled=0 WHERE plugin_id=? AND user_id=?",(plugin_id,uid))
+    return {"installed":False}
+
+
+@app.get("/v1/users/{username}/plugins")
+def scoped_list_plugins(tab:str="my-private",uid=Depends(scoped_user)):
+    return query_plugins(tab,uid)
+
+
+@app.post("/v1/users/{username}/plugins")
+def scoped_upload_plugin(body:PluginInput,uid=Depends(scoped_user)):
+    return register_plugin(body,uid)
