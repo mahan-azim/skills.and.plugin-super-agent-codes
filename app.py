@@ -1,7 +1,7 @@
 import os, uuid, contextlib, sqlite3, logging, hashlib, asyncio, time
 from fastapi import FastAPI, Request, Header, HTTPException, Depends
 from fastapi.responses import Response, JSONResponse
-import hmac, re, tempfile
+import hmac, re, tempfile, io, zipfile, threading
 from pathlib import Path
 from config_store import load_config, accounts, plan_limits, validate_zip, select_storage, MAX_ZIP
 app=FastAPI(title="SuperAgent Skills API",version="0.2.0")
@@ -29,17 +29,17 @@ async def require_application_key(request: Request, call_next):
 @app.get('/v1/connect')
 def connect_application():
     return {'connected':True,'user_auth_required':True}
-DB={"auth":os.getenv("AUTH_DATABASE_URL",""),"skills":os.getenv("SKILLS_DATABASE_URL","")}
-DEV={"auth":os.getenv("SKILLS_DEV_AUTH_SQLITE",""),"skills":os.getenv("SKILLS_DEV_CATALOG_SQLITE","")}
+DB={"auth":os.getenv("AUTH_DATABASE_URL",""),"skills":os.getenv("SKILLS_DATABASE_URL",""),"plugins":os.getenv("PLUGINS_DATABASE_URL","")}
+DEV={"auth":os.getenv("SKILLS_DEV_AUTH_SQLITE",""),"skills":os.getenv("SKILLS_DEV_CATALOG_SQLITE",""),"plugins":os.getenv("SKILLS_DEV_PLUGINS_SQLITE","")}
 
 @contextlib.contextmanager
 def tx(kind="skills",lock=False):
-    dsn=DB[kind]
+    dsn=DB.get(kind,"")
     if dsn:
         import psycopg
         from psycopg.rows import dict_row
         conn=psycopg.connect(dsn,row_factory=dict_row)
-    elif DEV[kind]:
+    elif DEV.get(kind):
         conn=sqlite3.connect(DEV[kind]); conn.row_factory=sqlite3.Row
     else: raise HTTPException(503,"Database is not configured")
     try:
@@ -54,7 +54,7 @@ def tx(kind="skills",lock=False):
 
 @app.on_event("startup")
 def init():
-    if not all(DB[k] or DEV[k] for k in DB): return
+    if not all(DB.get(k) or DEV.get(k) for k in ("auth","skills")): return
     if (DB["auth"] and DB["auth"]==DB["skills"]) or (DEV["auth"] and DEV["auth"]==DEV["skills"]):
         raise RuntimeError("Two separate databases are required")
     with tx("auth") as sql:
@@ -67,6 +67,12 @@ def init():
         sql("CREATE INDEX IF NOT EXISTS skill_access_user_idx ON skill_access(user_id)")
         sql("CREATE INDEX IF NOT EXISTS versions_hash_idx ON versions(sha256)")
 
+    if DB.get("plugins") or DEV.get("plugins"):
+        if ((DB.get("plugins") and DB["plugins"] in (DB.get("auth"),DB.get("skills"))) or
+            (DEV.get("plugins") and DEV["plugins"] in (DEV.get("auth"),DEV.get("skills")))):
+            raise RuntimeError("Plugins require a separate database")
+        init_plugins()
+
     for account in ACCOUNTS:
         if account.provider == "SIA":
             SIA_READY[account.id] = ensure_sia_bucket(account)
@@ -78,6 +84,53 @@ def init():
             except Exception:
                 STORAGE_READY[account.id]=False
                 log.warning("STORAGE_NOT_READY %s",account.id)
+    if os.getenv("SKILLS_SIA_PROBE", "").lower()=="true":
+        for account in ACCOUNTS:
+            if account.provider=="SIA" and account.index==0 and SIA_READY.get(account.id):
+                threading.Thread(target=sia_probe,args=(account,),daemon=True).start()
+
+def init_plugins():
+    # Metadata only: no bearer tokens, API keys, passwords, or executable code.
+    with tx("plugins") as sql:
+        sql("""CREATE TABLE IF NOT EXISTS plugin_catalog (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, name TEXT NOT NULL, connection_type TEXT NOT NULL, public_endpoint TEXT, version TEXT NOT NULL DEFAULT '1')""")
+        sql("""CREATE TABLE IF NOT EXISTS plugin_installations (plugin_id TEXT NOT NULL REFERENCES plugin_catalog(id), user_id TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(plugin_id,user_id))""")
+        sql("CREATE INDEX IF NOT EXISTS plugin_installations_user_idx ON plugin_installations(user_id)")
+        sql("""CREATE TABLE IF NOT EXISTS plugin_logos (plugin_id TEXT PRIMARY KEY REFERENCES plugin_catalog(id), mime_type TEXT NOT NULL CHECK(mime_type IN ('image/png','image/webp')), provider TEXT NOT NULL, object_key TEXT NOT NULL UNIQUE, sha256 TEXT NOT NULL, size_bytes BIGINT NOT NULL CHECK(size_bytes BETWEEN 1 AND 262144))""")
+    log.warning("PLUGIN_CATALOG_READY")
+
+
+def sia_probe_payload():
+    buf=io.BytesIO()
+    with zipfile.ZipFile(buf,"w") as archive:
+        archive.writestr(zipfile.ZipInfo("SKILL.md",(2020,1,1,0,0,0)),"---\nname: storage-probe\ndescription: Inert synthetic storage test\n---\nNo executable content.\n")
+    return buf.getvalue()
+
+
+def sia_probe(account):
+    # Exactly one deterministic, non-user object; never overwrite existing bytes.
+    from botocore.exceptions import ClientError
+    data=sia_probe_payload()
+    digest=hashlib.sha256(data).hexdigest()
+    key="_diagnostics/superagent-sia-"+digest+".zip"
+    client=s3_client(account)
+    created=False
+    try:
+        try:
+            client.head_object(Bucket=account.bucket,Key=key)
+        except ClientError as error:
+            if str(error.response.get("Error",{}).get("Code")) not in ("404","NoSuchKey","NotFound"):
+                raise
+            client.put_object(Bucket=account.bucket,Key=key,Body=data,ContentType="application/zip",IfNoneMatch="*")
+            created=True
+        result=backend(account,key,"GET")
+        if not hmac.compare_digest(hashlib.sha256(result).hexdigest(),digest):
+            raise RuntimeError("Probe integrity mismatch")
+        log.warning("SIA_PROBE_PUT_GET_OK" if created else "SIA_PROBE_REREAD_OK")
+        return True
+    except Exception:
+        log.warning("SIA_PROBE_FAILED")
+        return False
+
 
 def s3_client(account, timeout=10):
     import boto3
